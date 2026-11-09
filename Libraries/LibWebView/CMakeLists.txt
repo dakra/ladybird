@@ -171,7 +171,7 @@ elseif (LINUX)
 endif()
 
 if (NOT WIN32)
-    list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
+    list(APPEND SOURCES EmacsFrameEncoder.cpp EmacsProtocol.cpp EmacsTransport.cpp EmacsWebView.cpp TerminalInputParser.cpp TerminalWebView.cpp)
 else()
     list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
 endif()
@@ -263,6 +263,10 @@ set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebvi
 set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 if (LINUX)
     set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+endif()
+
+if (NOT WIN32)
+    target_link_libraries(LibWebView PRIVATE $<IF:$<TARGET_EXISTS:zstd::libzstd_shared>,zstd::libzstd_shared,zstd::libzstd_static>)
 endif()
 
 if (LINUX)

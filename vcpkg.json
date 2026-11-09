@@ -256,7 +256,11 @@
     },
     "wuffs",
     "zlib",
-    "zmij"
+    "zmij",
+    {
+      "name": "zstd",
+      "platform": "!windows"
+    }
   ],
   "features": {
     "qt": {
