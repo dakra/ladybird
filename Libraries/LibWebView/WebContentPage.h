@@ -481,6 +481,9 @@ private:
     virtual void did_forward_pinch_event_to_child_frame(Web::HTML::CrossProcessId frame_id, Web::PinchEvent) override;
     virtual void did_destroy_child_frame(Web::HTML::CrossProcessId frame_id, Optional<Web::HTML::CrossProcessId> parent_document_state_id) override;
     virtual void did_request_hyperlink_download(Web::HTML::SerializedEnvironmentSettingsObject fetch_client, URL::URL url, Optional<ByteString> proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy) override;
+    virtual void did_collect_hints(u64 request_id, JsonValue result) override;
+    virtual void did_prepare_hint_activation(u64 request_id, JsonValue result) override;
+    virtual void did_finish_hint_activation(u64 request_id, bool clicked) override;
     virtual void did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_change_title(Utf16String title) override;
     virtual void did_change_preferred_size(Gfx::IntSize size) override;

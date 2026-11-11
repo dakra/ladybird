@@ -1564,6 +1564,16 @@ static constexpr auto longest_user_activation_delivery = AK::Duration::from_seco
 
 void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 {
+    enqueue_input_event(move(event), RouteThroughCompositor::Yes);
+}
+
+void ViewImplementation::enqueue_input_event_bypassing_compositor(Web::InputEvent event)
+{
+    enqueue_input_event(move(event), RouteThroughCompositor::No);
+}
+
+void ViewImplementation::enqueue_input_event(Web::InputEvent event, RouteThroughCompositor route_through_compositor)
+{
     if (!m_accepts_input)
         return;
 
@@ -1644,6 +1654,7 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     m_pending_input_events.append({ move(event), page() });
 
     auto& pending = m_pending_input_events.last();
+    pending.may_route_through_compositor = route_through_compositor == RouteThroughCompositor::Yes;
     if (gives_user_activation) {
         auto now = MonotonicTime::now();
         pending.user_activation_time = now;
@@ -1767,7 +1778,7 @@ void ViewImplementation::send_input_event(size_t index)
                     pending.endpoint->async_mouse_event(event.clone_without_browser_data());
             } else if (event.locked_pointer_movement.has_value() || event.ends_middle_button_scroll)
                 pending.endpoint->async_mouse_event(event.clone_without_browser_data());
-            else if (!event.pointer_data.ptr() && pending.endpoint->handle_and_dispatch_mouse_event_in_compositor(event))
+            else if (pending.may_route_through_compositor && !event.pointer_data.ptr() && pending.endpoint->handle_and_dispatch_mouse_event_in_compositor(event))
                 pending.routed_through_compositor = true;
             else
                 pending.endpoint->async_mouse_event(event.clone_without_browser_data());
