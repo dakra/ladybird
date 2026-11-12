@@ -1253,6 +1253,7 @@ void PageClient::page_did_change_active_document_in_top_level_browsing_context(W
     clear_pending_dom_mutations();
     m_has_reported_first_paint = false;
     m_has_reported_first_contentful_paint = false;
+    page_did_change_input_method_context();
 
     if (m_web_ui && &m_web_ui->document() != &document)
         m_web_ui.clear();
@@ -1267,6 +1268,7 @@ void PageClient::page_did_change_active_document_in_top_level_browsing_context(W
 
 void PageClient::page_did_change_active_document_in_child_navigable(Web::DOM::Document& document)
 {
+    page_did_change_input_method_context();
     // An iframe's document logs to the tab's console too.
     // NB: Only an active document has its console read, so a document gets one when it becomes active, and the many
     //     documents that never do (such as those DOMParser creates) never incur one.
@@ -2187,6 +2189,7 @@ void PageClient::page_did_update_session_history_entry_document_state_navigable_
 void PageClient::page_did_change_focused_navigable(Web::HTML::CrossProcessId navigable_id)
 {
     client().async_did_change_focused_navigable(m_id, navigable_id);
+    page_did_change_input_method_context();
 }
 
 void PageClient::page_did_request_key_event_for_testing(Web::KeyEvent event)
