@@ -149,6 +149,9 @@ struct ProcessSpawnOptions {
     // process that is to be confined must not be on the one that a shell reads its commands from. Its standard streams
     // are then only of use to it if they are files or pipes.
     bool without_console { false };
+    // Start this process in a session of its own, without a controlling terminal, so that the hangup of a terminal or the
+    // signals sent to the process group of whoever started it do not reach it. Not combined with new_process_group.
+    bool new_session { false };
     ReadonlySpan<ByteString> arguments {};
     // The child's whole environment, as NAME=value strings. Without it, the child inherits the environment of this
     // process.

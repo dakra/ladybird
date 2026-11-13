@@ -196,10 +196,10 @@ ErrorOr<size_t> sendto(SocketHandle::NativeType sockfd, ReadonlyBytes, int flags
 CORE_API ErrorOr<size_t> recv(SocketHandle::NativeType sockfd, Bytes, int flags);
 ErrorOr<size_t> recvmsg(SocketHandle::NativeType sockfd, struct msghdr*, int flags);
 ErrorOr<size_t> recvfrom(SocketHandle::NativeType sockfd, Bytes, int flags, struct sockaddr*, socklen_t*);
-ErrorOr<void> getsockopt(SocketHandle::NativeType sockfd, int level, int option, void* value, socklen_t* value_size);
+CORE_API ErrorOr<void> getsockopt(SocketHandle::NativeType sockfd, int level, int option, void* value, socklen_t* value_size);
 CORE_API ErrorOr<void> setsockopt(SocketHandle::NativeType sockfd, int level, int option, void const* value, socklen_t value_size);
-ErrorOr<void> getsockname(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
-ErrorOr<void> getpeername(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+CORE_API ErrorOr<void> getsockname(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+CORE_API ErrorOr<void> getpeername(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
 #if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol);
 #endif
