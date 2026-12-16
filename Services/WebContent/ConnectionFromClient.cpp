@@ -114,6 +114,7 @@
 #include <WebContent/DevToolsDebugger.h>
 #include <WebContent/DevToolsIndexedDB.h>
 #include <WebContent/PageClient.h>
+#include <WebContent/PageElements.h>
 #include <WebContent/PageHints.h>
 #include <WebContent/PageHost.h>
 #include <WebContent/TestConnection.h>
@@ -2202,7 +2203,7 @@ void ConnectionFromClient::hints_cancel_click(Web::PageId page_id, u64 request_i
         PageHints::cancel_click(page->page(), request_id);
 }
 
-void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, String source, u64 maximum_json_bytes)
+void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, String source, bool print, u64 maximum_json_bytes)
 {
     auto page = this->page(page_id);
     auto document = page.has_value() && page->page().has_local_traversable() ? page->page().local_traversable()->active_document() : nullptr;
@@ -2210,7 +2211,7 @@ void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, 
         async_did_evaluate_script(page_id, request_id, true, "there is no document"_string);
         return;
     }
-    Web::evaluate_script(*document, source, [weak_this = make_weak_ptr<ConnectionFromClient>(), page_id, request_id, maximum_json_bytes](bool threw, String json_or_message) {
+    Web::evaluate_script(*document, source, print, [weak_this = make_weak_ptr<ConnectionFromClient>(), page_id, request_id, maximum_json_bytes](bool threw, String json_or_message) {
         if (!weak_this)
             return;
         if (json_or_message.byte_count() > maximum_json_bytes) {
@@ -2219,6 +2220,13 @@ void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, 
         }
         weak_this->async_did_evaluate_script(page_id, request_id, threw, move(json_or_message));
     });
+}
+
+void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Utf16String text)
+{
+    auto page = this->page(page_id);
+    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, text) : JsonValue {};
+    async_did_act_on_element(page_id, request_id, move(result));
 }
 
 static Web::Painting::FlexboxInspectorOverlayOptions flexbox_inspector_overlay_options_from_json(JsonValue const& options)

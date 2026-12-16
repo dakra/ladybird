@@ -14,8 +14,8 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Environment, Gc, JSONObject, OwnedExecutionContext, ScriptOrModule,
-    Throw, ThrowCompletionOr, Trace, Value, Vm, log_exception_if_enabled,
+    EmbedderCell, EmbedderClass, EmbedderValue, Environment, Gc, JSONObject, OwnedExecutionContext, PrimitiveString,
+    ScriptOrModule, Throw, ThrowCompletionOr, Trace, Value, Vm, log_exception_if_enabled,
 };
 
 use crate::bindings::cpp_cell::CppCell;
@@ -27,6 +27,7 @@ use crate::bindings::promise::{
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::html::devtools_console::console_text;
 use crate::html::environments::{clean_up_after_running_script, prepare_to_run_script};
 use crate::html::exception_reporting::{
     OmitError, extract_error_information, report_an_exception, report_an_exception_for_script,
@@ -205,6 +206,25 @@ fn json_of_value(vm: &Vm, value: Value, detailed_errors: bool) -> Result<ak::Utf
     }
 }
 
+/// The JSON of the value, or with `printed`, the JSON of the text a console prints for it, which runs none of the
+/// page's code.
+fn result_of_value(
+    vm: &Vm,
+    value: Value,
+    detailed_errors: bool,
+    printed: bool,
+) -> Result<ak::Utf16String, ak::Utf16String> {
+    if !printed {
+        return json_of_value(vm, value, detailed_errors);
+    }
+    let text = ak::Utf16String::from_utf8(&String::from_utf8_lossy(&console_text(vm, value)));
+    json_of_value(
+        vm,
+        Value::from_string(PrimitiveString::create(vm, text)),
+        detailed_errors,
+    )
+}
+
 /// The message of what a script threw: the message of an Error or a DOMException, or the value itself as a string. A
 /// detailed message of an object is the one the page's error handlers get, which has the name of an error before it.
 /// NB: Whatever the script threw must not get to run here, so this reads no accessor and stays away from the traps of
@@ -250,7 +270,7 @@ fn report_settled_result(
 /// and null if not. A result that is an object settles first as await would settle it, so that the callback hears of a
 /// promise once it is fulfilled or rejected, which may be after this returns, or never. With `detailed_errors` a
 /// result that JSON.stringify() throws for counts as thrown, where it is null otherwise, and the message of an error
-/// has its name before it.
+/// has its name before it. With `printed` the JSON is that of the text a console prints for the result.
 ///
 /// # Safety
 /// `on_settled` must be safe to call once with `context`.
@@ -259,6 +279,7 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
     script: NonNull<c_void>,
     wants_result: bool,
     detailed_errors: bool,
+    printed: bool,
     context: u64,
     on_settled: OnResultSettled,
 ) {
@@ -295,21 +316,21 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
     let settings = unsafe { CppEnvironmentSettingsObject::from_raw(settings) };
     if !value.is_object() {
         prepare_to_run_script(vm, &settings);
-        let json = json_of_value(vm, value, detailed_errors);
+        let json = result_of_value(vm, value, detailed_errors, printed);
         clean_up_after_running_script(vm, &settings);
         return report_settled_result(on_settled, context, json);
     }
 
-    type Captures = (u64, usize, bool);
+    type Captures = (u64, usize, bool, bool);
     fn on_fulfilled(_: &BrandedCallContext<'_>, captures: Captures, value: Value) -> WebIdlResult<Value> {
-        let (context, on_settled, detailed_errors) = captures;
+        let (context, on_settled, detailed_errors, printed) = captures;
         // NB: The reaction runs as a promise job of the realm of the script, which prepared its settings object.
-        let json = json_of_value(Vm::of_this_thread(), value, detailed_errors);
+        let json = result_of_value(Vm::of_this_thread(), value, detailed_errors, printed);
         report_settled_result(callback_of(on_settled), context, json);
         Ok(Value::UNDEFINED)
     }
     fn on_rejected(_: &BrandedCallContext<'_>, captures: Captures, reason: Value) -> WebIdlResult<Value> {
-        let (context, on_settled, detailed_errors) = captures;
+        let (context, on_settled, detailed_errors, _) = captures;
         let message = message_of_thrown_value(Vm::of_this_thread(), reason, detailed_errors);
         report_settled_result(callback_of(on_settled), context, Err(message));
         Ok(Value::UNDEFINED)
@@ -325,7 +346,7 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
         react_to_promise(
             vm,
             promise,
-            (context, on_settled as usize, detailed_errors),
+            (context, on_settled as usize, detailed_errors, printed),
             Some(on_fulfilled),
             Some(on_rejected),
         );

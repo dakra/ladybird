@@ -293,7 +293,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     hints_guard_click(Web::PageId page_id, u64 request_id, Optional<Web::UniqueNodeID> element, Optional<Web::HTML::CrossProcessId> frame, Optional<Web::HTML::CrossProcessId> root, Vector<u64> event_ids) =|
     hints_cancel_click(Web::PageId page_id, u64 request_id) =|
 
-    evaluate_script(Web::PageId page_id, u64 request_id, String source, u64 maximum_json_bytes) =|
+    evaluate_script(Web::PageId page_id, u64 request_id, String source, bool print, u64 maximum_json_bytes) =|
+    act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Utf16String text) =|
 
     set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) =|
     set_content_blockers(Core::AnonymousBuffer patterns) =|

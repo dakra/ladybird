@@ -2397,6 +2397,13 @@ EventResult EventHandler::insert_replacement_text(Utf16String const& text)
     return insert_text(DOM::RustFFI::InputType::InsertReplacementText, text, nullptr);
 }
 
+// Inserts the text into the focused editable as typing it does, in one input event of type insertText, but without key
+// events.
+EventResult EventHandler::insert_typed_text(Utf16String const& text)
+{
+    return insert_text(DOM::RustFFI::InputType::InsertText, text, nullptr);
+}
+
 EventResult EventHandler::insert_text(DOM::RustFFI::InputType input_type, Utf16String const& text, Utf16String const* html)
 {
     DOM::RustFFI::KeyInputState state;

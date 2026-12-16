@@ -69,6 +69,8 @@ unsafe extern "C" {
         document: *mut c_void,
         level: u8,
         destination: Destination,
+        text: Span<'_, u8>,
+        has_text: bool,
         context: *mut c_void,
         arguments: JsonCloneSteps,
     );
@@ -185,7 +187,7 @@ fn stack_frame<'a>(
 }
 
 impl DevToolsConsole {
-    fn send_log(&self, level: ConsoleLogLevel, destination: Destination, arguments: Vec<Json>) {
+    fn send_log(&self, level: ConsoleLogLevel, destination: Destination, arguments: Vec<Json>, text: Option<&str>) {
         let mut arguments = Some(Json::Array(arguments));
         let mut append_arguments = |builder: &JsonBuilder, _: &ErrorSlot| {
             if let Some(arguments) = arguments.take() {
@@ -196,7 +198,15 @@ impl DevToolsConsole {
         let (context, steps) = json_clone_steps(&mut append_arguments);
         // SAFETY: The document is live, and the steps outlive the call.
         unsafe {
-            web_html_devtools_console_send_log(self.document.as_ptr(), level as u8, destination, context, steps);
+            web_html_devtools_console_send_log(
+                self.document.as_ptr(),
+                level as u8,
+                destination,
+                Span::new(text.unwrap_or_default().as_bytes()),
+                text.is_some(),
+                context,
+                steps,
+            );
         }
     }
 
@@ -224,7 +234,7 @@ fn element_summary(value: Value) -> Option<Vec<u8>> {
 }
 
 /// The text that a console prints for a value.
-fn console_text(vm: &Vm, value: Value) -> Vec<u8> {
+pub(crate) fn console_text(vm: &Vm, value: Value) -> Vec<u8> {
     element_summary(value).unwrap_or_else(|| compact_text(vm, value))
 }
 
@@ -325,7 +335,7 @@ fn printer<'vm>(
             crate::html::debug_output::output_debug_message(log_level, Utf16View::of_string(&group.label));
             if let Some(devtools_console) = devtools_console {
                 let label = Utf16View::of_string(&group.label).to_wtf8();
-                devtools_console.send_log(log_level, Destination::BufferAndClient, vec![Json::String(label)]);
+                devtools_console.send_log(log_level, Destination::BufferAndClient, vec![Json::String(label)], None);
             }
             return Ok(Value::UNDEFINED);
         }
@@ -339,6 +349,7 @@ fn printer<'vm>(
 
     let mut buffered_arguments = Vec::new();
     let mut output_builder = Utf16StringBuilder::new();
+    let mut previews = Vec::new();
     let argument_count = values.len().min(MAX_ARGUMENT_COUNT);
     for (index, value) in values[..argument_count].iter().copied().enumerate() {
         if output_builder.len() >= MAX_OUTPUT_LENGTH {
@@ -359,6 +370,7 @@ fn printer<'vm>(
         let utf16_view = Utf16View::of_string(&utf16_text);
         let text_length = utf16_view.length_in_code_units();
         output_builder.append(utf16_view.substring_view(0, text_length.min(remaining)));
+        previews.push(utf16_text);
         if is_table {
             buffered_arguments.push(Json::string("Object"));
         } else if value.is_object() && element_summary(value).is_none() {
@@ -372,6 +384,7 @@ fn printer<'vm>(
             break;
         }
     }
+
     let output = output_builder.to_utf16_string();
     crate::html::debug_output::output_debug_message(log_level, Utf16View::of_string(&output));
 
@@ -379,11 +392,47 @@ fn printer<'vm>(
         return Ok(Value::UNDEFINED);
     };
 
+    // The arguments as a client that shows text prints them: a string as it is, and another value as its preview.
+    let mut plain_builder = Utf16StringBuilder::new();
+    for (index, value) in values[..argument_count].iter().copied().enumerate() {
+        if index > 0 {
+            if plain_builder.len() >= MAX_OUTPUT_LENGTH {
+                plain_builder.append_ascii(" ...");
+                break;
+            }
+            plain_builder.append_ascii(" ");
+        }
+        let text;
+        let view = match previews.get(index) {
+            _ if value.is_string() => {
+                text = value.as_string().utf16_string();
+                Utf16View::of_string(&text)
+            }
+            Some(preview) => Utf16View::of_string(preview),
+            None => {
+                text = Utf16String::from_utf8(&String::from_utf8_lossy(&console_text(vm, value)));
+                Utf16View::of_string(&text)
+            }
+        };
+        let remaining = MAX_OUTPUT_LENGTH.saturating_sub(plain_builder.len());
+        if view.length_in_code_units() > remaining {
+            plain_builder.append(view.substring_view(0, remaining));
+            plain_builder.append_ascii(" ...");
+            break;
+        }
+        plain_builder.append(view);
+        if index + 1 == argument_count && argument_count < values.len() {
+            plain_builder.append_ascii(" ...");
+        }
+    }
+
     // The history keeps primitive values and object summaries, without retaining objects or their properties.
+    let plain = Utf16View::of_string(&plain_builder.to_utf16_string()).to_utf8();
     devtools_console.send_log(
         if is_table { ConsoleLogLevel::Log } else { log_level },
         Destination::BufferOnly,
         buffered_arguments,
+        Some(&plain),
     );
 
     // A DevTools client that takes the messages gets grips for the objects instead, which it may expand.
@@ -398,7 +447,7 @@ fn printer<'vm>(
     } else {
         devtools_console.logged_objects.serialize_message_arguments(vm, &values)
     };
-    devtools_console.send_log(log_level, Destination::ClientOnly, serialized_arguments);
+    devtools_console.send_log(log_level, Destination::ClientOnly, serialized_arguments, Some(&plain));
     Ok(Value::UNDEFINED)
 }
 

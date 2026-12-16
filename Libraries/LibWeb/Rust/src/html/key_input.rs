@@ -2088,9 +2088,9 @@ impl KeyInput<'_, '_> {
         }
     }
 
-    /// Inserts the text of the data, which the user pastes or which replaces what is selected, with the input type
-    /// InsertFromPaste or InsertReplacementText, into the InputEventsTarget of the active document, after a
-    /// beforeinput event.
+    /// Inserts the text of the data, which the user pastes, types without keys or which replaces what is selected, with
+    /// the input type InsertFromPaste, InsertText or InsertReplacementText, into the InputEventsTarget of the active
+    /// document, after a beforeinput event.
     fn insert_text(&mut self, input_type: InputType, data: InputData) -> EventResult {
         if self.state.active_document().is_none() || !self.state.fully_active {
             return EventResult::Dropped;
@@ -3184,7 +3184,7 @@ pub unsafe extern "C" fn rust_html_handle_text_editing_command(
     key_input.handle_text_editing_command(*command)
 }
 
-/// Inserts the text of `data` with the input type, InsertFromPaste or InsertReplacementText, in the navigable of
+/// Inserts the text of `data` with the input type, InsertFromPaste, InsertText or InsertReplacementText, in the navigable of
 /// `handler`, which sees `state`, for C++.
 ///
 /// # Safety

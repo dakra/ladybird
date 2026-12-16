@@ -165,7 +165,7 @@ void web_html_write_debug_line(u8 const* line, size_t length)
 extern "C" {
 GC::ForeignCell* web_dom_document_devtools_console(DOM::Document&);
 bool web_html_devtools_console_takes_messages(DOM::Document&);
-void web_html_devtools_console_send_log(DOM::Document&, u8 level, ConsoleMessageDestination, void* context, WebDriver::JSONCloneSteps arguments);
+void web_html_devtools_console_send_log(DOM::Document&, u8 level, ConsoleMessageDestination, ReadonlyBytes text, bool has_text, void* context, WebDriver::JSONCloneSteps arguments);
 void web_html_devtools_console_send_trace(DOM::Document&, ReadonlyBytes label, DevToolsConsoleStackFrame const* frames, size_t frame_count);
 void web_html_devtools_console_send_error(DOM::Document&, ReadonlyBytes name, ReadonlyBytes message, DevToolsConsoleStackFrame const* frames, size_t frame_count, bool in_promise);
 void web_html_devtools_console_send_group_end(DOM::Document&);
@@ -183,7 +183,7 @@ bool web_html_devtools_console_takes_messages(DOM::Document& document)
     return document.page().client().devtools_takes_console_messages();
 }
 
-void web_html_devtools_console_send_log(DOM::Document& document, u8 level, ConsoleMessageDestination destination, void* context, WebDriver::JSONCloneSteps arguments)
+void web_html_devtools_console_send_log(DOM::Document& document, u8 level, ConsoleMessageDestination destination, ReadonlyBytes text, bool has_text, void* context, WebDriver::JSONCloneSteps arguments)
 {
     auto arguments_array = MUST(WebDriver::json_clone(context, arguments));
     Vector<JsonValue> serialized_arguments;
@@ -201,6 +201,7 @@ void web_html_devtools_console_send_log(DOM::Document& document, u8 level, Conso
                 .type = WebView::ConsoleLogType::ConsoleAPI,
                 .location = {},
                 .stacktrace = {},
+                .text = has_text ? Optional<String> { String::from_utf8_without_validation(text) } : OptionalNone {},
             },
         },
         destination);

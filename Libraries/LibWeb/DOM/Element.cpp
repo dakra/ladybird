@@ -4437,9 +4437,9 @@ void RustFFI::web_dom_element_unblock_rendering(Node* element)
     as<Element>(*element).unblock_rendering();
 }
 
-void scroll_element_into_view(Element& element, Bindings::ScrollBehavior behavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_)
+void scroll_element_into_view(Element& element, Bindings::ScrollBehavior behavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_, ScrollIntoViewMode mode)
 {
-    web_dom_scroll_into_view(&element, nullptr, behavior, block, inline_);
+    web_dom_scroll_into_view(&element, nullptr, behavior, block, inline_, mode);
 }
 
 }

@@ -72,10 +72,14 @@ constexpr size_t maximum_eval_value_bytes = 16 * MiB;
 constexpr i64 default_eval_timeout_in_milliseconds = 30'000;
 constexpr i64 maximum_eval_timeout_in_milliseconds = 3'600'000;
 
+// The time the answer to a message may take: its `timeout` in milliseconds, or the default.
+WEBVIEW_API ErrorOr<AK::Duration> timeout_from(JsonObject const&);
+
 // What an eval message asks for.
 struct Eval {
     String source;
     AK::Duration timeout;
+    bool print { false };
 };
 
 // The source of an eval message that has `args` is a call of the function it names with them.
@@ -83,6 +87,15 @@ WEBVIEW_API ErrorOr<Eval> eval_from(JsonObject const&);
 // The value of a script from its JSON, as JSON.stringify() writes it, with a replacement character for each surrogate
 // that is not part of a pair.
 WEBVIEW_API ErrorOr<JsonValue> eval_value_from_json(StringView);
+
+// What a click, fill or wait_for message, or a screenshot of an element, asks for.
+struct ElementRequest {
+    String selector;
+    String text;
+    AK::Duration timeout;
+};
+
+WEBVIEW_API ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const&);
 
 struct Viewport {
     Web::DevicePixelSize size;

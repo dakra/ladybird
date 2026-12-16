@@ -42,6 +42,7 @@ use crate::dom::remove::remove_all_children;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
+use crate::dom::strings::units_equal;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::html_element::set_attribute_value;
 use crate::html::option;
@@ -1324,6 +1325,52 @@ pub unsafe extern "C" fn rust_html_select_did_select_item(select: &NodeCell, has
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     did_select_item(&mut main_thread, select, has_id.then_some(id));
+}
+
+/// Chooses the first option of `select` that can be chosen whose label is `name`, or else the first whose value is, as
+/// a user does: it alone is selected, and select update notifications are sent where that changes the selectedness of
+/// an option. Answers whether there is such an option.
+///
+/// # Safety
+///
+/// The element must be a live select element, `name` the raw word of a live string, and the call must be made on the
+/// main thread. Runs script.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_select_choose_option_named(select: &NodeCell, name: usize) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
+    // SAFETY: The string is live for the call.
+    let name = unsafe { BorrowedString::from_raw(name) };
+    let changed = with_rooted_nodes(&mut main_thread, |main_thread, options| {
+        // NB: Setting the selectedness of an option can run script, which can remove options, so the list is rooted.
+        for option in select::list_of_options(select) {
+            options.push(option);
+        }
+        let options = options.as_slice();
+        let find = |string_of: fn(&MainThread<'_>, NodeRef) -> ak::Utf16String| {
+            options.iter().copied().find(|&option| {
+                !option::is_disabled(main_thread, option)
+                    && units_equal(string_of(main_thread, option).as_units(), name.units())
+            })
+        };
+        let chosen = find(option::label).or_else(|| find(option::value))?;
+        let mut changed = false;
+        for &option in options {
+            let selected = option == chosen;
+            changed |= option::selectedness(option) != selected;
+            choose(main_thread, option, selected);
+        }
+        select::update_selectedness(main_thread, select);
+        Some(changed)
+    });
+    let Some(changed) = changed else {
+        return false;
+    };
+    if changed {
+        clone_selected_option_into_select_button(&mut main_thread, select);
+        send_select_update_notifications(&mut main_thread, select);
+    }
+    true
 }
 
 /// Has the button of `select` show or hide its chevron icon, as its computed appearance is none or not.

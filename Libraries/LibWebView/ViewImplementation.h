@@ -812,6 +812,7 @@ public:
     Function<void(WebContentPage&, u64 request_id, JsonValue const&)> on_hint_activation_prepared;
     Function<void(WebContentPage&, u64 request_id, bool clicked)> on_hint_activation_finished;
     Function<void(WebContentPage&, u64 request_id, bool threw, String const& json_or_message)> on_script_evaluated;
+    Function<void(WebContentPage&, u64 request_id, JsonValue const&)> on_element_acted;
     Function<void(ConsoleOutput)> on_console_message;
     Function<void(Web::UniqueNodeID)> on_inspect_element_request;
     Function<void(u64 request_id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ByteBuffer, Optional<String>, String, bool, Web::Fetch::Infrastructure::RequestPriority)> on_network_request_started;

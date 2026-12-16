@@ -57,7 +57,11 @@ public:
     i64 viewport_area() const { return static_cast<i64>(m_viewport_size.width().value()) * m_viewport_size.height().value(); }
 
     // The client asked for the view to close, or its page did: what the client waits for is answered first.
-    void will_close() { fail_pending_requests("the view is closed"sv); }
+    void will_close()
+    {
+        fail_pending_requests("the view is closed"sv);
+        fail_element_requests("the view is closed"sv);
+    }
 
     void did_block_download(StringView name);
     void did_get_opened_by_page() { m_opened_by_page = true; }
@@ -92,12 +96,33 @@ private:
         JsonValue request;
         NonnullRefPtr<WebContentPage> page;
         RefPtr<Core::Timer> timeout;
+        bool is_completion { false };
     };
 
     struct PendingScreenshot {
         JsonValue request;
         Optional<ByteString> path;
         RefPtr<WebContentPage> page;
+        bool of_element { false };
+    };
+
+    // A click, fill, wait_for or screenshot of an element. The page is asked again while something is in the way,
+    // until the time is over, also when it goes to another document.
+    struct ElementRequest {
+        JsonValue request;
+        String type;
+        String selector;
+        String text;
+        Optional<ByteString> path;
+        AK::Duration time;
+        RefPtr<Core::Timer> timeout;
+        RefPtr<Core::Timer> retry;
+        // The question the page was asked and has yet to answer, or the click it guards.
+        u64 question { 0 };
+        u64 click { 0 };
+        RefPtr<WebContentPage> asked {};
+        // What was in the way the last time the page answered.
+        String obstacle {};
     };
 
     // An element a hint session labels, in the process hosting its document.
@@ -197,7 +222,16 @@ private:
     void handle_request_selection(JsonObject const&);
     void handle_eval(JsonObject const&);
     void did_evaluate_script(WebContentPage&, u64 request_id, bool threw, String const& json_or_message);
+    void handle_complete(JsonObject const&);
     void fail_pending_requests(StringView text);
+    void handle_element_request(StringView type, JsonObject const&);
+    void ask_about_element(u64 id);
+    void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
+    void element_request_timed_out(u64 id);
+    void finish_element_request(u64 id, Optional<String> error);
+    void fail_element_requests(StringView text);
+    // Clicks the primary button at the point in the viewport, once the guards of the click know its events.
+    void click_guarded(Gfx::IntPoint, Function<void(Vector<u64> event_ids)> const& guard);
     void handle_screenshot(JsonObject const&);
     void save_screenshot(PendingScreenshot const&, Gfx::Bitmap const&);
 
@@ -275,6 +309,7 @@ private:
     String m_find_query;
     bool m_console_enabled { false };
     HashMap<u64, PendingRequest> m_pending_requests;
+    HashMap<u64, ElementRequest> m_element_requests;
     // The screenshot of the whole page that the page has been asked for.
     Optional<PendingScreenshot> m_pending_screenshot;
     // The page's request for the select dropdown that the client was asked about.

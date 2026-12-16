@@ -16,6 +16,7 @@ ErrorOr<void> IPC::encode(Encoder& encoder, WebView::ConsoleLog const& log)
     TRY(encoder.encode(log.type));
     TRY(encoder.encode(log.location));
     TRY(encoder.encode(log.stacktrace));
+    TRY(encoder.encode(log.text));
 
     return {};
 }
@@ -28,8 +29,9 @@ ErrorOr<WebView::ConsoleLog> IPC::decode(Decoder& decoder)
     auto type = TRY(decoder.decode<WebView::ConsoleLogType>());
     auto location = TRY(decoder.decode<Optional<WebView::StackFrame>>());
     auto stacktrace = TRY(decoder.decode<Optional<Vector<WebView::StackFrame>>>());
+    auto text = TRY(decoder.decode<Optional<String>>());
 
-    return WebView::ConsoleLog { level, move(arguments), type, move(location), move(stacktrace) };
+    return WebView::ConsoleLog { level, move(arguments), type, move(location), move(stacktrace), move(text) };
 }
 
 template<>

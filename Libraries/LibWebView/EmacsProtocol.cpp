@@ -88,19 +88,27 @@ String wire_text(StringView text)
     return String::from_utf8_with_replacement_character(text, String::WithBOMHandling::No);
 }
 
+ErrorOr<AK::Duration> timeout_from(JsonObject const& object)
+{
+    auto milliseconds = default_eval_timeout_in_milliseconds;
+    if (auto timeout = object.get("timeout"sv); timeout.has_value() && !timeout->is_null()) {
+        if (!timeout->is_number())
+            return Error::from_string_literal("the timeout is a number of milliseconds");
+        milliseconds = static_cast<i64>(clamp(timeout->get_double_with_precision_loss().value(), 1.0, static_cast<double>(maximum_eval_timeout_in_milliseconds)));
+    }
+    return AK::Duration::from_milliseconds(milliseconds);
+}
+
 ErrorOr<Eval> eval_from(JsonObject const& object)
 {
     auto source = object.get_string("source"sv);
     if (!source.has_value())
         return Error::from_string_literal("eval needs a source");
+    auto print = object.get("print"sv);
+    if (print.has_value() && !print->is_null() && !print->is_bool())
+        return Error::from_string_literal("print is true or false");
 
-    auto milliseconds = default_eval_timeout_in_milliseconds;
-    if (auto timeout = object.get("timeout"sv); timeout.has_value() && !timeout->is_null()) {
-        if (!timeout->is_number())
-            return Error::from_string_literal("the timeout of an eval is a number of milliseconds");
-        milliseconds = static_cast<i64>(clamp(timeout->get_double_with_precision_loss().value(), 1.0, static_cast<double>(maximum_eval_timeout_in_milliseconds)));
-    }
-    Eval eval { source.release_value(), AK::Duration::from_milliseconds(milliseconds) };
+    Eval eval { source.release_value(), TRY(timeout_from(object)), print.has_value() && print->is_bool() && print->as_bool() };
 
     auto arguments = object.get("args"sv);
     if (!arguments.has_value() || arguments->is_null())
@@ -119,6 +127,17 @@ ErrorOr<Eval> eval_from(JsonObject const& object)
     call.append(')');
     eval.source = TRY(call.to_string());
     return eval;
+}
+
+ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& object)
+{
+    auto selector = object.get_string("selector"sv);
+    if (!selector.has_value())
+        return Error::from_string_literal("a selector is needed");
+    auto text = object.get_string("text"sv);
+    if (type == "fill"sv && !text.has_value())
+        return Error::from_string_literal("fill needs a text");
+    return ElementRequest { selector.release_value(), type == "fill"sv ? text.release_value() : String {}, TRY(timeout_from(object)) };
 }
 
 ErrorOr<JsonValue> eval_value_from_json(StringView json)

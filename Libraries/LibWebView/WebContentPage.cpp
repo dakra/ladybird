@@ -4726,6 +4726,12 @@ void WebContentPage::did_evaluate_script(u64 request_id, bool threw, String json
         view().on_script_evaluated(*this, request_id, threw, json_or_message);
 }
 
+void WebContentPage::did_act_on_element(u64 request_id, JsonValue result)
+{
+    if (view().on_element_acted)
+        view().on_element_acted(*this, request_id, result);
+}
+
 void WebContentPage::did_destroy_child_frame(Web::HTML::CrossProcessId frame_id, Optional<Web::HTML::CrossProcessId> parent_document_state_id)
 {
     auto child_frame = traversable().find(frame_id);

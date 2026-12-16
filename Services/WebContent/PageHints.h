@@ -13,6 +13,7 @@
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/PixelUnits.h>
 
 namespace WebContent {
 
@@ -37,6 +38,16 @@ JsonValue prepare_activation(Web::Page&, Web::UniqueNodeID);
 // go on to.
 void guard_click(Web::Page&, u64 request_id, Optional<Web::UniqueNodeID> element, Optional<Web::HTML::CrossProcessId> frame, Optional<Web::HTML::CrossProcessId> root, Vector<u64> event_ids, Function<void(bool clicked)> on_finish);
 void cancel_click(Web::Page&, u64 request_id);
+
+// The boxes of an element, in its document's viewport. An element with `display: contents` has none of its own, and
+// shows as the boxes of its children.
+Vector<Web::CSSPixelRect> client_rects_of(Web::DOM::Element&);
+// A point of the element in the viewport of the page's top-level document where a mouse event would hit it, if the
+// element is in that document and shows there.
+Optional<Web::CSSPixelPoint> hit_point_in_top_level_viewport(Web::Page&, Web::DOM::Element&);
+// Whether the element takes typed text: a mutable textarea, a mutable input of a type with selectable text, or an
+// editing host.
+bool is_text_field(Web::DOM::Element const&);
 // Forgets a page that is gone.
 void forget(Web::PageId);
 

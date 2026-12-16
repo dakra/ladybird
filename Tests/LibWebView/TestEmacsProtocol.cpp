@@ -771,6 +771,39 @@ TEST_CASE(evals_have_a_source_and_a_timeout)
     EXPECT(eval_of(R"({"source":"1","args":{}})"sv).is_error());
 }
 
+TEST_CASE(evals_print_when_asked)
+{
+    EXPECT(!MUST(eval_of(R"({"source":"1"})"sv)).print);
+    EXPECT(!MUST(eval_of(R"({"source":"1","print":null})"sv)).print);
+    EXPECT(!MUST(eval_of(R"({"source":"1","print":false})"sv)).print);
+    EXPECT(MUST(eval_of(R"({"source":"1","print":true})"sv)).print);
+    EXPECT(eval_of(R"({"source":"1","print":1})"sv).is_error());
+}
+
+static ErrorOr<ElementRequest> element_request_of(StringView type, StringView message)
+{
+    return element_request_from(type, MUST(JsonValue::from_string(message)).as_object());
+}
+
+TEST_CASE(element_requests_have_a_selector_and_a_timeout)
+{
+    auto click = MUST(element_request_of("click"sv, R"({"selector":"a.next","text":"ignored"})"sv));
+    EXPECT_EQ(click.selector, "a.next"_string);
+    EXPECT(click.text.is_empty());
+    EXPECT_EQ(click.timeout.to_milliseconds(), default_eval_timeout_in_milliseconds);
+
+    auto fill = MUST(element_request_of("fill"sv, R"({"selector":"#q","text":"é\n","timeout":250})"sv));
+    EXPECT_EQ(fill.text, "é\n"_string);
+    EXPECT_EQ(fill.timeout.to_milliseconds(), 250);
+    EXPECT_EQ(MUST(element_request_of("wait_for"sv, R"({"selector":"","timeout":0})"sv)).timeout.to_milliseconds(), 1);
+
+    EXPECT(element_request_of("click"sv, "{}"sv).is_error());
+    EXPECT(element_request_of("wait_for"sv, R"({"selector":["a"]})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q"})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":null})"sv).is_error());
+    EXPECT(element_request_of("click"sv, R"({"selector":"a","timeout":"soon"})"sv).is_error());
+}
+
 TEST_CASE(evals_with_args_call_the_source)
 {
     EXPECT_EQ(MUST(eval_of(R"({"source":"f","args":[]})"sv)).source, "(f\n)()"_string);

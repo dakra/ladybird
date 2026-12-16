@@ -325,9 +325,10 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
                 }
 
                 StringBuilder text;
-                for (auto const& argument : log.arguments) {
-                    if (text.length() > maximum_text_bytes)
-                        break;
+                if (log.text.has_value())
+                    text.append(*log.text);
+                for (size_t i = 0; !log.text.has_value() && i < log.arguments.size() && text.length() <= maximum_text_bytes; ++i) {
+                    auto const& argument = log.arguments[i];
                     if (!text.is_empty())
                         text.append(' ');
                     if (argument.is_string())
@@ -358,6 +359,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         m_hint_activations.clear();
         m_hint_clicks.clear();
         fail_pending_requests("the page crashed"sv);
+        fail_element_requests("the page crashed"sv);
 
         auto crashed = message("crashed"sv);
         crashed.set("reason"sv, reason == WebContentCrashReason::RejectedIPC ? "rejected_ipc"sv : "process_crash"sv);
@@ -379,6 +381,16 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         auto screenshot = m_pending_screenshot.has_value() && m_pending_screenshot->page == &page() ? move(m_pending_screenshot) : Optional<PendingScreenshot> {};
         fail_pending_requests("the page went to another document"sv);
         m_pending_screenshot = move(screenshot);
+
+        // What waits for an element goes on in this document. A page of another process may not answer what it was
+        // asked, so this one is asked.
+        Vector<u64> unanswered;
+        for (auto const& [id, element] : m_element_requests) {
+            if (element.question != 0 && element.asked.ptr() != &page())
+                unanswered.append(id);
+        }
+        for (auto id : unanswered)
+            ask_about_element(id);
     };
 
     on_close = [this] {
@@ -396,6 +408,9 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
     on_script_evaluated = [this](WebContentPage& page, u64 request_id, bool threw, String const& json_or_message) {
         did_evaluate_script(page, request_id, threw, json_or_message);
+    };
+    on_element_acted = [this](WebContentPage& page, u64 question, JsonValue const& result) {
+        did_act_on_element(page, question, result);
     };
 
     on_new_web_view = [this](auto, auto, CanonicalTraversable& traversable) {
@@ -619,7 +634,11 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
 }
 
-EmacsWebView::~EmacsWebView() = default;
+EmacsWebView::~EmacsWebView()
+{
+    // ViewImplementation answers the completions that are still asked for once the members of this class are gone.
+    on_completed_js_console_input.clear();
+}
 
 JsonObject EmacsWebView::message(StringView type) const
 {
@@ -768,6 +787,11 @@ void EmacsWebView::client_went_away()
     // The labels were for the client that asked for them, as are the answers it waits for.
     end_hint_session(HintSessionEnd::Silently);
     m_pending_requests.clear();
+    for (auto& [id, element] : m_element_requests) {
+        element.timeout->stop();
+        element.retry->stop();
+    }
+    m_element_requests.clear();
     m_pending_screenshot.clear();
     if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
         Application::the().cancel_screenshot(*request_id);
@@ -1141,6 +1165,10 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         handle_screenshot(object);
     } else if (type == "eval"sv) {
         handle_eval(object);
+    } else if (type == "complete"sv) {
+        handle_complete(object);
+    } else if (type == "click"sv || type == "fill"sv || type == "wait_for"sv) {
+        handle_element_request(type, object);
     } else if (type == "set_console"sv) {
         m_console_enabled = object.get_bool("enabled"sv).value_or(false);
         start_sending_console_output(m_console_enabled, m_console_enabled);
@@ -1389,14 +1417,14 @@ void EmacsWebView::handle_eval(JsonObject const& object)
     });
     m_pending_requests.set(id, PendingRequest { move(request), page(), timeout });
     timeout->start();
-    page().async_evaluate_script(id, eval.value().source, EmacsProtocol::maximum_eval_value_bytes);
+    page().async_evaluate_script(id, eval.value().source, eval.value().print, EmacsProtocol::maximum_eval_value_bytes);
 }
 
 void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, bool threw, String const& json_or_message)
 {
     // NB: The answer may come after the timeout, and only the page that was asked may give it.
     auto found = m_pending_requests.find(request_id);
-    if (found == m_pending_requests.end() || found->value.page.ptr() != &page || !found->value.timeout)
+    if (found == m_pending_requests.end() || found->value.page.ptr() != &page || !found->value.timeout || found->value.is_completion)
         return;
     auto request = move(found->value.request);
     m_pending_requests.remove(found);
@@ -1416,9 +1444,62 @@ void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, boo
     send(result);
 }
 
+void EmacsWebView::handle_complete(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    auto source = object.get_string("source"sv);
+    auto timeout = EmacsProtocol::timeout_from(object);
+    if (request.is_null()) {
+        send_error("complete needs a request"sv, request);
+        return;
+    }
+    if (!source.has_value()) {
+        send_error("complete needs a source"sv, request);
+        return;
+    }
+    if (timeout.is_error()) {
+        send_error(timeout.error().string_literal(), request);
+        return;
+    }
+    if (!page().is_open()) {
+        send_error("the page crashed"sv, request);
+        return;
+    }
+
+    auto id = m_server.next_request_id();
+    auto timer = Core::Timer::create_single_shot(timeout.value(), [weak_this = make_weak_ptr<EmacsWebView>(), id, milliseconds = timeout.value().to_milliseconds()] {
+        if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
+            weak_this->send_error(wire_formatted("the page gave no completions within {} ms", milliseconds), pending->request);
+    });
+    m_pending_requests.set(id, PendingRequest { move(request), page(), timer, true });
+    timer->start();
+    complete_js_console_input(*source, [weak_this = make_weak_ptr<EmacsWebView>(), id](ErrorOr<DevTools::DevToolsDelegate::ConsoleInputCompletion> completion) {
+        auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {};
+        if (!pending.has_value())
+            return;
+        pending->timeout->stop();
+        JsonArray matches;
+        String prefix;
+        if (!completion.is_error() && completion.value().matches.has_value()) {
+            for (auto const& match : *completion.value().matches)
+                matches.must_append(wire_text(match));
+            prefix = wire_text(completion.value().match_prop);
+        }
+        auto completions = weak_this->message("completions"sv);
+        completions.set("request"sv, move(pending->request));
+        completions.set("matches"sv, move(matches));
+        completions.set("prefix"sv, move(prefix));
+        weak_this->send(completions);
+    });
+}
+
 void EmacsWebView::handle_screenshot(JsonObject const& object)
 {
     auto kind = object.get_string("kind"sv).value_or("visible"_string);
+    if (kind == "element"sv) {
+        handle_element_request("screenshot"sv, object);
+        return;
+    }
     PendingScreenshot screenshot {
         .request = echoed(object, "request"sv),
         .path = object.get_string("path"sv).map([](auto const& path) { return path.to_byte_string(); }),
@@ -1452,7 +1533,7 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
     }
 
     if (kind != "full"sv) {
-        send_error("screenshot needs kind visible or full"sv, screenshot.request);
+        send_error("screenshot needs kind visible, full or element"sv, screenshot.request);
         return;
     }
     if (m_pending_screenshot.has_value()) {
@@ -1472,7 +1553,7 @@ void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::Sharea
     auto pending = m_pending_screenshot.release_value();
 
     if (!screenshot.is_valid()) {
-        send_error("cannot take a screenshot of the whole page"sv, pending.request);
+        send_error(pending.of_element ? "cannot take a screenshot of the element"sv : "cannot take a screenshot of the whole page"sv, pending.request);
         return;
     }
     save_screenshot(pending, *screenshot.bitmap());
@@ -1840,16 +1921,22 @@ void EmacsWebView::did_prepare_hint_activation(WebContentPage& page, u64 request
         guards.append({ *parent_page, {}, navigable->id(), local_root_id_of(*navigable->parent()) });
     }
 
-    auto first_id = next_input_event_id();
-    Vector<u64> event_ids { first_id, first_id + 1, first_id + 2 };
     HintClick click { session_id.as_integer<u64>(), {}, page, MonotonicTime::now() + hint_answer_timeout };
     auto now = MonotonicTime::now();
     m_hint_clicks.remove_all_matching([&](auto const&, auto const& click) { return click.deadline < now; });
-    for (auto& guard : guards) {
-        guard.page->async_hints_guard_click(request_id, guard.element, guard.frame, guard.root, event_ids);
-        click.pages.append(guard.page);
-    }
+    click_guarded(position, [&](Vector<u64> event_ids) {
+        for (auto& guard : guards) {
+            guard.page->async_hints_guard_click(request_id, guard.element, guard.frame, guard.root, event_ids);
+            click.pages.append(guard.page);
+        }
+    });
     m_hint_clicks.set(request_id, move(click));
+}
+
+void EmacsWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u64> event_ids)> const& guard)
+{
+    auto first_id = next_input_event_id();
+    guard({ first_id, first_id + 1, first_id + 2 });
 
     // NB: The events take the connection the guards took, after them.
     enqueue_input_event_bypassing_compositor(mouse_event(Web::MouseEvent::Type::MouseMove, position, MouseButton::None, MouseButton::None, KeyModifier::Mod_None));
@@ -1864,6 +1951,19 @@ void EmacsWebView::did_prepare_hint_activation(WebContentPage& page, u64 request
 
 void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_id, bool clicked)
 {
+    // NB: The process guarding the click of an element says how it ended, as it does for a hint.
+    Optional<u64> element_id;
+    for (auto const& [id, element] : m_element_requests) {
+        if (element.click == request_id && element.asked.ptr() == &page)
+            element_id = id;
+    }
+    if (element_id.has_value()) {
+        if (!clicked && page.is_open())
+            page.async_hints_cancel_click(request_id);
+        finish_element_request(*element_id, clicked ? Optional<String> {} : "the element moved or was covered before the click"_string);
+        return;
+    }
+
     auto click = m_hint_clicks.get(request_id);
     if (!click.has_value() || !any_of(click->pages, [&](auto const& guarding) { return guarding.ptr() == &page; }))
         return;
@@ -1879,6 +1979,198 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
             guarding->async_hints_cancel_click(request_id);
     }
     send_hint_error("the element moved or was covered before the click, so nothing was activated"sv, JsonValue { finished.session_id });
+}
+
+static constexpr auto element_retry_interval = AK::Duration::from_milliseconds(100);
+
+void EmacsWebView::handle_element_request(StringView type, JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    if (request.is_null()) {
+        send_error(wire_formatted("{} needs a request", type));
+        return;
+    }
+    auto element = EmacsProtocol::element_request_from(type, object);
+    if (element.is_error()) {
+        send_error(element.error().string_literal(), move(request));
+        return;
+    }
+    if (!page().is_open()) {
+        send_error("the page crashed"sv, move(request));
+        return;
+    }
+
+    auto id = m_server.next_request_id();
+    auto timeout = Core::Timer::create_single_shot(element.value().timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
+        if (weak_this)
+            weak_this->element_request_timed_out(id);
+    });
+    auto retry = Core::Timer::create_single_shot(element_retry_interval, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
+        if (weak_this)
+            weak_this->ask_about_element(id);
+    });
+    m_element_requests.set(id,
+        ElementRequest {
+            .request = move(request),
+            .type = MUST(String::from_utf8(type)),
+            .selector = move(element.value().selector),
+            .text = move(element.value().text),
+            .path = type == "screenshot"sv ? object.get_string("path"sv).map([](auto const& path) { return path.to_byte_string(); }) : Optional<ByteString> {},
+            .time = element.value().timeout,
+            .timeout = timeout,
+            .retry = retry,
+        });
+    timeout->start();
+    ask_about_element(id);
+}
+
+void EmacsWebView::ask_about_element(u64 id)
+{
+    auto found = m_element_requests.find(id);
+    if (found == m_element_requests.end() || !page().is_open())
+        return;
+    auto& element = found->value;
+    element.question = m_server.next_request_id();
+    element.asked = page();
+    page().async_act_on_element(element.question, element.type, Utf16String::from_utf8(element.selector), Utf16String::from_utf8(element.text));
+}
+
+static String element_error(StringView selector, StringView text, StringView obstacle)
+{
+    if (obstacle == "missing"sv)
+        return wire_formatted("nothing matches {}", selector);
+    if (obstacle == "hidden"sv)
+        return wire_formatted("nothing that matches {} shows", selector);
+    if (obstacle == "disabled"sv)
+        return wire_formatted("what {} finds is disabled", selector);
+    if (obstacle == "read_only"sv)
+        return wire_formatted("what {} finds is read-only", selector);
+    if (obstacle == "covered"sv)
+        return wire_formatted("what {} finds is covered", selector);
+    if (obstacle == "unfocused"sv)
+        return wire_formatted("what {} finds does not keep the focus", selector);
+    if (obstacle == "dialog"sv)
+        return "a dialog holds the page up"_string;
+    if (obstacle == "paused"sv)
+        return "a script of the page waits"_string;
+    if (obstacle == "bad_selector"sv)
+        return wire_formatted("{} is not a selector", selector);
+    if (obstacle == "not_fillable"sv)
+        return wire_formatted("what {} finds is neither a text field nor a select", selector);
+    if (obstacle == "no_option"sv)
+        return wire_formatted("the select that {} finds has no option {} to choose", selector, text);
+    return "the page gave an answer that cannot be used"_string;
+}
+
+void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonValue const& result)
+{
+    // NB: Only the page that was asked answers, and an answer can come after the time is over.
+    Optional<u64> id;
+    for (auto const& [key, element] : m_element_requests) {
+        if (element.question == question && element.asked.ptr() == &page)
+            id = key;
+    }
+    if (!id.has_value())
+        return;
+    auto& element = m_element_requests.find(*id)->value;
+    element.question = 0;
+    // What a page of another process found is no element of this view's document.
+    if (&page != &this->page()) {
+        ask_about_element(*id);
+        return;
+    }
+
+    auto const* answer = result.is_object() ? &result.as_object() : nullptr;
+    auto status = answer ? answer->get_string("status"sv).value_or({}) : String {};
+    if (status == "done"sv && element.type.is_one_of("wait_for"sv, "fill"sv)) {
+        finish_element_request(*id, {});
+        return;
+    }
+    if (status.is_one_of("missing"sv, "hidden"sv, "disabled"sv, "read_only"sv, "covered"sv, "dialog"sv, "paused"sv)) {
+        element.obstacle = move(status);
+        element.retry->start();
+        return;
+    }
+    if (status.is_one_of("bad_selector"sv, "not_fillable"sv, "no_option"sv, "unfocused"sv)) {
+        finish_element_request(*id, element_error(element.selector, element.text, status));
+        return;
+    }
+
+    auto node = answer ? number(*answer, "node"sv) : Optional<double> {};
+    if (status == "node"sv && element.type == "screenshot"sv && node.has_value()) {
+        if (m_pending_screenshot.has_value()) {
+            finish_element_request(*id, "a screenshot is already being taken"_string);
+            return;
+        }
+        auto screenshot = m_element_requests.take(*id).release_value();
+        screenshot.timeout->stop();
+        screenshot.retry->stop();
+        m_pending_screenshot = PendingScreenshot { move(screenshot.request), move(screenshot.path), page, true };
+        page.async_take_dom_node_screenshot(request_screenshot_of_page(), Web::UniqueNodeID { static_cast<i64>(*node) });
+        return;
+    }
+
+    auto x = answer ? number(*answer, "x"sv) : Optional<double> {};
+    auto y = answer ? number(*answer, "y"sv) : Optional<double> {};
+    if (status == "click"sv && element.type == "click"sv && node.has_value() && x.has_value() && y.has_value()
+        && *x >= 0 && *x < maximum_viewport_dimension && *y >= 0 && *y < maximum_viewport_dimension) {
+        Gfx::IntPoint position { static_cast<int>(*x), static_cast<int>(*y) };
+        if (Gfx::IntRect { {}, viewport_size().to_type<int>() }.contains(position)) {
+            element.click = m_server.next_request_id();
+            click_guarded(position, [&](Vector<u64> event_ids) {
+                page.async_hints_guard_click(element.click, Web::UniqueNodeID { static_cast<i64>(*node) }, {}, {}, move(event_ids));
+            });
+            return;
+        }
+    }
+    finish_element_request(*id, "the page gave an answer that cannot be used"_string);
+}
+
+void EmacsWebView::element_request_timed_out(u64 id)
+{
+    auto found = m_element_requests.find(id);
+    if (found == m_element_requests.end())
+        return;
+    auto& element = found->value;
+    auto milliseconds = element.time.to_milliseconds();
+    String error;
+    if (element.click != 0) {
+        // NB: The click does not come after its answer.
+        if (element.asked && element.asked->is_open())
+            element.asked->async_hints_cancel_click(element.click);
+        error = wire_formatted("the click was not over within {} ms", milliseconds);
+    } else if (!element.obstacle.is_empty()) {
+        error = wire_formatted("{}, after {} ms", element_error(element.selector, element.text, element.obstacle), milliseconds);
+    } else {
+        error = wire_formatted("the page gave no answer within {} ms", milliseconds);
+    }
+    finish_element_request(id, move(error));
+}
+
+void EmacsWebView::finish_element_request(u64 id, Optional<String> error)
+{
+    auto element = m_element_requests.take(id);
+    if (!element.has_value())
+        return;
+    element->timeout->stop();
+    element->retry->stop();
+    if (error.has_value()) {
+        send_error(*error, move(element->request));
+        return;
+    }
+    auto done = message("done"sv);
+    done.set("request"sv, move(element->request));
+    send(done);
+}
+
+void EmacsWebView::fail_element_requests(StringView text)
+{
+    auto requests = move(m_element_requests);
+    for (auto& [id, element] : requests) {
+        element.timeout->stop();
+        element.retry->stop();
+        send_error(text, move(element.request));
+    }
 }
 
 Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)

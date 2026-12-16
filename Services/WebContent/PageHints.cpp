@@ -179,7 +179,7 @@ static bool is_link(Web::DOM::Element const& element)
     return href_of(element).has_value();
 }
 
-static bool is_text_field(Web::DOM::Element const& element)
+bool is_text_field(Web::DOM::Element const& element)
 {
     if (auto const* text_area = as_if<Web::HTML::HTMLTextAreaElement>(element))
         return text_area->is_mutable();
@@ -351,9 +351,7 @@ static CSSPixelRect bounding_client_rect_of(Web::DOM::Element const& element)
     return rect;
 }
 
-// The boxes of an element, in its document's viewport. An element with `display: contents` has none of its own, and
-// shows as the boxes of its children.
-static Vector<CSSPixelRect> client_rects_of(Web::DOM::Element& element)
+Vector<CSSPixelRect> client_rects_of(Web::DOM::Element& element)
 {
     if (!element.has_display_contents()) {
         Vector<CSSPixelRect> rects;
@@ -860,6 +858,17 @@ JsonValue prepare_activation(Web::Page& page, UniqueNodeID node_id)
     answer.set("x"sv, position.x().value());
     answer.set("y"sv, position.y().value());
     return answer;
+}
+
+Optional<CSSPixelPoint> hit_point_in_top_level_viewport(Web::Page& page, Web::DOM::Element& element)
+{
+    if (!page.has_local_traversable())
+        return {};
+    auto& root = *page.local_traversable();
+    auto hit_point = hit_point_of(page, root, element, client_rects_of(element), {}, visible_part_of_root(root));
+    if (!hit_point.has_value())
+        return {};
+    return hit_point->point;
 }
 
 void guard_click(Web::Page& page, u64 request_id, Optional<UniqueNodeID> element, Optional<Web::HTML::CrossProcessId> frame, Optional<Web::HTML::CrossProcessId> root, Vector<u64> event_ids, Function<void(bool clicked)> on_finish)

@@ -58,6 +58,9 @@ struct WEBCOMMON_API ConsoleLog {
     ConsoleLogType type { ConsoleLogType::ConsoleAPI };
     Optional<StackFrame> location;
     Optional<Vector<StackFrame>> stacktrace;
+    // The arguments as text, as a client that shows text prints them: a string as it is, and another value as a
+    // console's preview of it.
+    Optional<String> text {};
 };
 
 struct WEBCOMMON_API ConsoleError {

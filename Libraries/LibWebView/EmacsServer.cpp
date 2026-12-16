@@ -347,8 +347,8 @@ void EmacsServer::handle_control(JsonObject const& message)
     static constexpr Array commands = {
         "mouse"sv, "key"sv, "text"sv, "set_viewport"sv, "set_visibility"sv, "set_focus"sv, "load"sv, "load_html"sv,
         "reload"sv, "stop"sv, "history"sv, "zoom"sv, "find"sv, "find_step"sv, "edit"sv, "paste"sv,
-        "request_selection"sv, "screenshot"sv, "eval"sv, "set_console"sv, "request_source"sv, "hints"sv,
-        "hints_narrow"sv, "hints_end"sv
+        "request_selection"sv, "screenshot"sv, "eval"sv, "complete"sv, "click"sv, "fill"sv, "wait_for"sv,
+        "set_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv, "hints_end"sv
     };
     if (type->starts_with_bytes("hints"sv) && commands.contains_slow(type->bytes_as_string_view())) {
         // NB: An error that answers a hints message names the session it did.
@@ -415,6 +415,7 @@ void EmacsServer::handle_hello(JsonObject const& message)
     JsonArray features;
     features.must_append("hints"sv);
     features.must_append("eval"sv);
+    features.must_append("elements"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     welcome.set("views"sv, move(views));

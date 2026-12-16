@@ -129,6 +129,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_prepare_hint_activation(Web::PageId page_id, u64 request_id, JsonValue result) =|
     did_finish_hint_activation(Web::PageId page_id, u64 request_id, bool clicked) =|
     did_evaluate_script(Web::PageId page_id, u64 request_id, bool threw, String json_or_message) =|
+    did_act_on_element(Web::PageId page_id, u64 request_id, JsonValue result) =|
     did_finish_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) =|
     did_request_hyperlink_download(Web::PageId page_id, Web::HTML::SerializedEnvironmentSettingsObject fetch_client, URL::URL url, Optional<ByteString> proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy) =|
     did_request_certificate_warning(Web::PageId page_id, URL::URL url, Web::HTML::CrossProcessId document_state_id) =|
