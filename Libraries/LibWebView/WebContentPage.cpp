@@ -4720,6 +4720,12 @@ void WebContentPage::did_finish_hint_activation(u64 request_id, bool clicked)
         view().on_hint_activation_finished(*this, request_id, clicked);
 }
 
+void WebContentPage::did_evaluate_script(u64 request_id, bool threw, String json_or_message)
+{
+    if (view().on_script_evaluated)
+        view().on_script_evaluated(*this, request_id, threw, json_or_message);
+}
+
 void WebContentPage::did_destroy_child_frame(Web::HTML::CrossProcessId frame_id, Optional<Web::HTML::CrossProcessId> parent_document_state_id)
 {
     auto child_frame = traversable().find(frame_id);

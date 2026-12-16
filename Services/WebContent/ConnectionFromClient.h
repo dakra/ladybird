@@ -231,6 +231,7 @@ private:
     virtual void hints_activate(Web::PageId page_id, u64 request_id, Web::UniqueNodeID node_id) override;
     virtual void hints_guard_click(Web::PageId page_id, u64 request_id, Optional<Web::UniqueNodeID> element, Optional<Web::HTML::CrossProcessId> frame, Optional<Web::HTML::CrossProcessId> root, Vector<u64> event_ids) override;
     virtual void hints_cancel_click(Web::PageId page_id, u64 request_id) override;
+    virtual void evaluate_script(Web::PageId page_id, u64 request_id, String source, u64 maximum_json_bytes) override;
     virtual void highlight_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options) override;
     virtual void clear_flexbox_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void highlight_grid(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options) override;

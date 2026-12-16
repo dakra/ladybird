@@ -88,6 +88,81 @@ String wire_text(StringView text)
     return String::from_utf8_with_replacement_character(text, String::WithBOMHandling::No);
 }
 
+ErrorOr<Eval> eval_from(JsonObject const& object)
+{
+    auto source = object.get_string("source"sv);
+    if (!source.has_value())
+        return Error::from_string_literal("eval needs a source");
+
+    auto milliseconds = default_eval_timeout_in_milliseconds;
+    if (auto timeout = object.get("timeout"sv); timeout.has_value() && !timeout->is_null()) {
+        if (!timeout->is_number())
+            return Error::from_string_literal("the timeout of an eval is a number of milliseconds");
+        milliseconds = static_cast<i64>(clamp(timeout->get_double_with_precision_loss().value(), 1.0, static_cast<double>(maximum_eval_timeout_in_milliseconds)));
+    }
+    Eval eval { source.release_value(), AK::Duration::from_milliseconds(milliseconds) };
+
+    auto arguments = object.get("args"sv);
+    if (!arguments.has_value() || arguments->is_null())
+        return eval;
+    if (!arguments->is_array())
+        return Error::from_string_literal("the args of an eval are an array");
+
+    // NB: The source may end in a comment, which the line break ends.
+    StringBuilder call;
+    call.appendff("({}\n)(", eval.source);
+    for (size_t i = 0; i < arguments->as_array().size(); ++i) {
+        if (i != 0)
+            call.append(',');
+        arguments->as_array().at(i).serialize(call);
+    }
+    call.append(')');
+    eval.source = TRY(call.to_string());
+    return eval;
+}
+
+ErrorOr<JsonValue> eval_value_from_json(StringView json)
+{
+    if (json.length() > maximum_eval_value_bytes)
+        return Error::from_string_literal("the value is too long");
+    if (!Utf8View { json }.validate(AllowLonelySurrogates::No))
+        return Error::from_string_literal("the value is not UTF-8");
+
+    auto code_unit_at = [&](size_t index) -> Optional<u16> {
+        if (index + 6 > json.length() || json[index] != '\\' || json[index + 1] != 'u')
+            return {};
+        return parse_hexadecimal_number<u16>(json.substring_view(index + 2, 4), TrimWhitespace::No);
+    };
+
+    // JSON.stringify() escapes just the surrogates that are not part of a pair, but what a process sends can be
+    // anything.
+    StringBuilder builder { json.length() };
+    for (size_t i = 0; i < json.length();) {
+        if (json[i] != '\\') {
+            builder.append(json[i++]);
+            continue;
+        }
+        auto code_unit = code_unit_at(i);
+        if (!code_unit.has_value()) {
+            auto escape = json.substring_view(i, min<size_t>(2, json.length() - i));
+            builder.append(escape);
+            i += escape.length();
+            continue;
+        }
+        auto length = 6uz;
+        if (AK::UnicodeUtils::is_utf16_high_surrogate(*code_unit)) {
+            if (auto next = code_unit_at(i + 6); next.has_value() && AK::UnicodeUtils::is_utf16_low_surrogate(*next))
+                length = 12;
+        }
+        if (length == 6 && is_unicode_surrogate(*code_unit))
+            builder.append("\\ufffd"sv);
+        else
+            builder.append(json.substring_view(i, length));
+        i += length;
+    }
+    return JsonValue::from_string(builder.string_view());
+}
+
 static Optional<double> number(JsonObject const& object, StringView key)
 {
     auto value = object.get(key);

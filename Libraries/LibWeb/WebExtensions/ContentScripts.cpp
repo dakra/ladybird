@@ -29,7 +29,7 @@ bool rust_html_the_end_has_dispatched_dom_content_loaded(Web::DOM::Document cons
 // Defined in Bindings/Rust/src/bindings/world_realms.rs.
 GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Web::Bindings::Wrappable* window, Web::Bindings::WrapperWorld* wrapper_world);
 // Defined in Bindings/Rust/src/html/running_scripts.rs.
-void web_html_run_a_classic_script_for_settled_json_result(Web::HTML::ClassicScript&, bool wants_result, u64 context, void (*on_settled)(u64 context, bool threw, FlatPtr string));
+void web_html_run_a_classic_script_for_settled_json_result(Web::HTML::ClassicScript&, bool wants_result, bool detailed_errors, u64 context, void (*on_settled)(u64 context, bool threw, FlatPtr string));
 }
 
 namespace Web::WebExtensions {
@@ -249,7 +249,7 @@ static void run_script_for_settled_result(DOM::Document& document, HTML::Classic
     static u64 next_serial = 1;
     auto serial = next_serial++;
     awaited_results().set(serial, { document.id(), move(callback) });
-    web_html_run_a_classic_script_for_settled_json_result(script, wants_result == WantsResult::Yes, serial, [](u64 serial, bool threw, FlatPtr string) {
+    web_html_run_a_classic_script_for_settled_json_result(script, wants_result == WantsResult::Yes, false, serial, [](u64 serial, bool threw, FlatPtr string) {
         auto result = Utf16String::adopt_raw(string).to_utf8();
         if (auto awaited = awaited_results().take(serial); awaited.has_value())
             awaited->callback(threw ? ContentInjectionOutcome::Threw : ContentInjectionOutcome::Done, move(result));

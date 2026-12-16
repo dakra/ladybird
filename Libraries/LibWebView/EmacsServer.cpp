@@ -347,8 +347,8 @@ void EmacsServer::handle_control(JsonObject const& message)
     static constexpr Array commands = {
         "mouse"sv, "key"sv, "text"sv, "set_viewport"sv, "set_visibility"sv, "set_focus"sv, "load"sv, "load_html"sv,
         "reload"sv, "stop"sv, "history"sv, "zoom"sv, "find"sv, "find_step"sv, "edit"sv, "paste"sv,
-        "request_selection"sv, "screenshot"sv, "set_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv,
-        "hints_end"sv
+        "request_selection"sv, "screenshot"sv, "eval"sv, "set_console"sv, "request_source"sv, "hints"sv,
+        "hints_narrow"sv, "hints_end"sv
     };
     if (type->starts_with_bytes("hints"sv) && commands.contains_slow(type->bytes_as_string_view())) {
         // NB: An error that answers a hints message names the session it did.
@@ -361,7 +361,7 @@ void EmacsServer::handle_control(JsonObject const& message)
             error.set("id"sv, *id);
         send(error);
     } else if (commands.contains_slow(type->bytes_as_string_view())) {
-        send_error(view_id, "unknown view"sv);
+        send_error(view_id, "unknown view"sv, echoed(message, "request"sv));
     }
 }
 
@@ -414,6 +414,7 @@ void EmacsServer::handle_hello(JsonObject const& message)
     welcome.set("host"sv, move(host));
     JsonArray features;
     features.must_append("hints"sv);
+    features.must_append("eval"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     welcome.set("views"sv, move(views));
@@ -467,13 +468,15 @@ void EmacsServer::handle_create_view(JsonObject const& message)
 void EmacsServer::handle_close_view(JsonObject const& message)
 {
     auto view_id = message.get_u32("view"sv);
-    if (!view_with_id(view_id)) {
+    auto* view = view_with_id(view_id);
+    if (!view) {
         // NB: A view its page closed was announced closed already.
         if (!view_id.has_value() || *view_id >= m_next_view_id)
             send_error(view_id, "unknown view"sv);
         return;
     }
 
+    view->will_close();
     remove_view(*view_id);
 
     JsonObject closed;

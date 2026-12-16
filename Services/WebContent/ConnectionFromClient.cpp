@@ -83,6 +83,7 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/RenderingStats.h>
+#include <LibWeb/Page/ScriptEvaluation.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/FlexboxInspectorOverlay.h>
@@ -2199,6 +2200,25 @@ void ConnectionFromClient::hints_cancel_click(Web::PageId page_id, u64 request_i
 {
     if (auto page = this->page(page_id); page.has_value())
         PageHints::cancel_click(page->page(), request_id);
+}
+
+void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, String source, u64 maximum_json_bytes)
+{
+    auto page = this->page(page_id);
+    auto document = page.has_value() && page->page().has_local_traversable() ? page->page().local_traversable()->active_document() : nullptr;
+    if (!document) {
+        async_did_evaluate_script(page_id, request_id, true, "there is no document"_string);
+        return;
+    }
+    Web::evaluate_script(*document, source, [weak_this = make_weak_ptr<ConnectionFromClient>(), page_id, request_id, maximum_json_bytes](bool threw, String json_or_message) {
+        if (!weak_this)
+            return;
+        if (json_or_message.byte_count() > maximum_json_bytes) {
+            threw = true;
+            json_or_message = "the value is too long"_string;
+        }
+        weak_this->async_did_evaluate_script(page_id, request_id, threw, move(json_or_message));
+    });
 }
 
 static Web::Painting::FlexboxInspectorOverlayOptions flexbox_inspector_overlay_options_from_json(JsonValue const& options)

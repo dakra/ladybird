@@ -484,6 +484,7 @@ private:
     virtual void did_collect_hints(u64 request_id, JsonValue result) override;
     virtual void did_prepare_hint_activation(u64 request_id, JsonValue result) override;
     virtual void did_finish_hint_activation(u64 request_id, bool clicked) override;
+    virtual void did_evaluate_script(u64 request_id, bool threw, String json_or_message) override;
     virtual void did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_change_title(Utf16String title) override;
     virtual void did_change_preferred_size(Gfx::IntSize size) override;

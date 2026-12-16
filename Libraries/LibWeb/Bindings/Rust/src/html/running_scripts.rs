@@ -28,7 +28,9 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::environments::{clean_up_after_running_script, prepare_to_run_script};
-use crate::html::exception_reporting::{OmitError, report_an_exception, report_an_exception_for_script};
+use crate::html::exception_reporting::{
+    OmitError, extract_error_information, report_an_exception, report_an_exception_for_script,
+};
 use crate::html::microtask_queue::{perform_a_microtask_checkpoint, verify_script_is_allowed};
 use crate::html::scripts::javascript_state_of;
 use crate::webidl::dom_exception::AnyDOMException;
@@ -193,24 +195,26 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_string_result(
     true
 }
 
-/// The JSON of the value, as JSON.stringify() gives it, run with the settings object of the script. A value that has no
-/// JSON, such as undefined, or whose serialization throws, is null.
-fn json_of_result(vm: &Vm, settings: &CppEnvironmentSettingsObject, value: Value) -> ak::Utf16String {
-    prepare_to_run_script(vm, settings);
-    let json = JSONObject::stringify_impl(vm, value, Value::UNDEFINED, Value::UNDEFINED);
-    clean_up_after_running_script(vm, settings);
-    match json {
-        Ok(Some(json)) => json,
-        _ => ak::Utf16String::from_utf8("null"),
+/// The JSON of the value, as JSON.stringify() gives it. A value that has no JSON, such as undefined, is null. One whose
+/// serialization throws is null too, or, with detailed errors, the error is the message of what was thrown.
+fn json_of_value(vm: &Vm, value: Value, detailed_errors: bool) -> Result<ak::Utf16String, ak::Utf16String> {
+    match JSONObject::stringify_impl(vm, value, Value::UNDEFINED, Value::UNDEFINED) {
+        Ok(Some(json)) => Ok(json),
+        Err(exception) if detailed_errors => Err(message_of_thrown_value(vm, exception.value(), true)),
+        _ => Ok(ak::Utf16String::from_utf8("null")),
     }
 }
 
-/// The message of what a script threw: the message of an Error or a DOMException, or the value itself as a string.
+/// The message of what a script threw: the message of an Error or a DOMException, or the value itself as a string. A
+/// detailed message of an object is the one the page's error handlers get, which has the name of an error before it.
 /// NB: Whatever the script threw must not get to run here, so this reads no accessor and stays away from the traps of
 ///     a proxy, as extract_error_information() does.
-fn message_of_thrown_value(vm: &Vm, value: Value) -> ak::Utf16String {
+fn message_of_thrown_value(vm: &Vm, value: Value, detailed: bool) -> ak::Utf16String {
     if !value.is_object() {
         return value.to_utf16_string_without_side_effects();
+    }
+    if detailed {
+        return extract_error_information(vm, value).message;
     }
     if let Some(exception) = AnyDOMException::of_value(value) {
         return exception.message_string().clone();
@@ -229,7 +233,13 @@ fn message_of_thrown_value(vm: &Vm, value: Value) -> ak::Utf16String {
 /// the message of what it threw, as a string that the callee owns.
 type OnResultSettled = unsafe extern "C" fn(context: u64, threw: bool, string: usize);
 
-fn report_settled_result(on_settled: OnResultSettled, context: u64, threw: bool, string: ak::Utf16String) {
+fn report_settled_result(
+    on_settled: OnResultSettled,
+    context: u64,
+    json_or_message: Result<ak::Utf16String, ak::Utf16String>,
+) {
+    let threw = json_or_message.is_err();
+    let (Ok(string) | Err(string)) = json_or_message;
     // SAFETY: The caller of run_a_classic_script_for_settled_json_result() passes a callback that is safe to call with
     //         its context once.
     unsafe { on_settled(context, threw, string.into_raw()) };
@@ -238,7 +248,9 @@ fn report_settled_result(on_settled: OnResultSettled, context: u64, threw: bool,
 /// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false, and calls
 /// `on_settled` once with the message of what it threw, or else with the JSON of its result if `wants_result` is true,
 /// and null if not. A result that is an object settles first as await would settle it, so that the callback hears of a
-/// promise once it is fulfilled or rejected, which may be after this returns, or never.
+/// promise once it is fulfilled or rejected, which may be after this returns, or never. With `detailed_errors` a
+/// result that JSON.stringify() throws for counts as thrown, where it is null otherwise, and the message of an error
+/// has its name before it.
 ///
 /// # Safety
 /// `on_settled` must be safe to call once with `context`.
@@ -246,6 +258,7 @@ fn report_settled_result(on_settled: OnResultSettled, context: u64, threw: bool,
 pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
     script: NonNull<c_void>,
     wants_result: bool,
+    detailed_errors: bool,
     context: u64,
     on_settled: OnResultSettled,
 ) {
@@ -253,12 +266,12 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
     let value = match run_a_classic_script(vm, script, false, None) {
         Ok(value) => value,
         Err(exception) => {
-            let message = message_of_thrown_value(vm, exception.value());
-            return report_settled_result(on_settled, context, true, message);
+            let message = message_of_thrown_value(vm, exception.value(), detailed_errors);
+            return report_settled_result(on_settled, context, Err(message));
         }
     };
     if !wants_result {
-        return report_settled_result(on_settled, context, false, ak::Utf16String::from_utf8("null"));
+        return report_settled_result(on_settled, context, Ok(ak::Utf16String::from_utf8("null")));
     }
     // NB: Serializing the value may run script, such as a toJSON() method, which runs as the script did, with its
     //     settings object. A script that may no longer run has a result of null.
@@ -276,28 +289,29 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
         )
     };
     if !can_run {
-        return report_settled_result(on_settled, context, false, ak::Utf16String::from_utf8("null"));
+        return report_settled_result(on_settled, context, Ok(ak::Utf16String::from_utf8("null")));
     }
     // SAFETY: LibWeb writes the live settings object of the script, which the script keeps alive.
     let settings = unsafe { CppEnvironmentSettingsObject::from_raw(settings) };
     if !value.is_object() {
-        let json = json_of_result(vm, &settings, value);
-        return report_settled_result(on_settled, context, false, json);
+        prepare_to_run_script(vm, &settings);
+        let json = json_of_value(vm, value, detailed_errors);
+        clean_up_after_running_script(vm, &settings);
+        return report_settled_result(on_settled, context, json);
     }
 
-    fn on_fulfilled(_: &BrandedCallContext<'_>, captures: (u64, usize), value: Value) -> WebIdlResult<Value> {
-        let vm = Vm::of_this_thread();
+    type Captures = (u64, usize, bool);
+    fn on_fulfilled(_: &BrandedCallContext<'_>, captures: Captures, value: Value) -> WebIdlResult<Value> {
+        let (context, on_settled, detailed_errors) = captures;
         // NB: The reaction runs as a promise job of the realm of the script, which prepared its settings object.
-        let json = match JSONObject::stringify_impl(vm, value, Value::UNDEFINED, Value::UNDEFINED) {
-            Ok(Some(json)) => json,
-            _ => ak::Utf16String::from_utf8("null"),
-        };
-        report_settled_result(callback_of(captures.1), captures.0, false, json);
+        let json = json_of_value(Vm::of_this_thread(), value, detailed_errors);
+        report_settled_result(callback_of(on_settled), context, json);
         Ok(Value::UNDEFINED)
     }
-    fn on_rejected(_: &BrandedCallContext<'_>, captures: (u64, usize), reason: Value) -> WebIdlResult<Value> {
-        let message = message_of_thrown_value(Vm::of_this_thread(), reason);
-        report_settled_result(callback_of(captures.1), captures.0, true, message);
+    fn on_rejected(_: &BrandedCallContext<'_>, captures: Captures, reason: Value) -> WebIdlResult<Value> {
+        let (context, on_settled, detailed_errors) = captures;
+        let message = message_of_thrown_value(Vm::of_this_thread(), reason, detailed_errors);
+        report_settled_result(callback_of(on_settled), context, Err(message));
         Ok(Value::UNDEFINED)
     }
     fn callback_of(address: usize) -> OnResultSettled {
@@ -311,7 +325,7 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
         react_to_promise(
             vm,
             promise,
-            (context, on_settled as usize),
+            (context, on_settled as usize, detailed_errors),
             Some(on_fulfilled),
             Some(on_rejected),
         );

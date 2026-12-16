@@ -749,3 +749,64 @@ TEST_CASE(wire_text_is_valid_and_bounded)
     builder.append("é"sv);
     EXPECT_EQ(wire_text(builder.string_view()).byte_count(), maximum_text_bytes - 1);
 }
+
+static ErrorOr<Eval> eval_of(StringView message)
+{
+    return eval_from(MUST(JsonValue::from_string(message)).as_object());
+}
+
+TEST_CASE(evals_have_a_source_and_a_timeout)
+{
+    auto eval = MUST(eval_of(R"({"source":"document.title"})"sv));
+    EXPECT_EQ(eval.source, "document.title"_string);
+    EXPECT_EQ(eval.timeout.to_milliseconds(), default_eval_timeout_in_milliseconds);
+
+    EXPECT_EQ(MUST(eval_of(R"({"source":"1","timeout":250})"sv)).timeout.to_milliseconds(), 250);
+    EXPECT_EQ(MUST(eval_of(R"({"source":"1","timeout":-5})"sv)).timeout.to_milliseconds(), 1);
+    EXPECT_EQ(MUST(eval_of(R"({"source":"1","timeout":1e300})"sv)).timeout.to_milliseconds(), maximum_eval_timeout_in_milliseconds);
+
+    EXPECT(eval_of("{}"sv).is_error());
+    EXPECT(eval_of(R"({"source":5})"sv).is_error());
+    EXPECT(eval_of(R"({"source":"1","timeout":"soon"})"sv).is_error());
+    EXPECT(eval_of(R"({"source":"1","args":{}})"sv).is_error());
+}
+
+TEST_CASE(evals_with_args_call_the_source)
+{
+    EXPECT_EQ(MUST(eval_of(R"({"source":"f","args":[]})"sv)).source, "(f\n)()"_string);
+    EXPECT_EQ(MUST(eval_of(R"({"source":"(a) => a // the first","args":["q\"'\n</script>",[1,{"b":null}],true]})"sv)).source,
+        "((a) => a // the first\n)(\"q\\\"'\\n</script>\",[1,{\"b\":null}],true)"_string);
+}
+
+TEST_CASE(eval_values_keep_their_json)
+{
+    for (auto json : { "null"sv, "true"sv, "\"a\\nb\""sv, "0.30000000000000004"sv, "-12"sv, "9007199254740991"sv,
+             "[1,[],{}]"sv, "{\"b\":1,\"a\":{\"c\":[null]}}"sv, "\"\\\\ud800\""sv }) {
+        auto value = eval_value_from_json(json);
+        VERIFY(!value.is_error());
+        EXPECT_EQ(value.value().serialized(), json);
+    }
+    EXPECT(eval_value_from_json(""sv).is_error());
+    EXPECT(eval_value_from_json("{"sv).is_error());
+    EXPECT(eval_value_from_json("1}"sv).is_error());
+    EXPECT(eval_value_from_json("\"\\"sv).is_error());
+    EXPECT(eval_value_from_json("\"\\u12"sv).is_error());
+    EXPECT(eval_value_from_json("\"\xed\xa0\x80\""sv).is_error());
+
+    auto deep = ByteString::formatted("{}{}", ByteString::repeated('[', 100'000), ByteString::repeated(']', 100'000));
+    EXPECT(eval_value_from_json(deep).is_error());
+    auto long_string = ByteString::formatted("\"{}\"", ByteString::repeated('a', maximum_eval_value_bytes));
+    EXPECT(eval_value_from_json(long_string).is_error());
+}
+
+TEST_CASE(eval_values_have_no_lone_surrogates)
+{
+    auto string_of = [](StringView json) { return MUST(eval_value_from_json(json)).as_string(); };
+    EXPECT_EQ(string_of("\"a\\ud800b\""sv), "a\uFFFDb"_string);
+    EXPECT_EQ(string_of("\"\\udc00\""sv), "\uFFFD"_string);
+    EXPECT_EQ(string_of("\"\\ud800\\ud800\\udc00\""sv), "\uFFFD\U00010000"_string);
+    EXPECT_EQ(string_of("\"\\ud83d\\ude00\""sv), "\U0001F600"_string);
+    EXPECT_EQ(string_of("\"\\u00e9\\u0041\""sv), "éA"_string);
+    auto object = MUST(eval_value_from_json("{\"\\ud800\":1}"sv));
+    EXPECT_EQ(object.as_object().get_integer<int>("\uFFFD"sv), 1);
+}

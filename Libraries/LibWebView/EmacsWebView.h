@@ -56,6 +56,9 @@ public:
     // How many device pixels the viewport has.
     i64 viewport_area() const { return static_cast<i64>(m_viewport_size.width().value()) * m_viewport_size.height().value(); }
 
+    // The client asked for the view to close, or its page did: what the client waits for is answered first.
+    void will_close() { fail_pending_requests("the view is closed"sv); }
+
     void did_block_download(StringView name);
     void did_get_opened_by_page() { m_opened_by_page = true; }
 
@@ -84,9 +87,17 @@ private:
         Function<void(bool)> on_complete;
     };
 
+    // A message of the client with a request, which the page it was passed on to has yet to answer.
+    struct PendingRequest {
+        JsonValue request;
+        NonnullRefPtr<WebContentPage> page;
+        RefPtr<Core::Timer> timeout;
+    };
+
     struct PendingScreenshot {
         JsonValue request;
         Optional<ByteString> path;
+        RefPtr<WebContentPage> page;
     };
 
     // An element a hint session labels, in the process hosting its document.
@@ -156,7 +167,8 @@ private:
     // time, and adds none while the connection is behind; meanwhile the latest of each type is held back.
     void send_latest(JsonObject);
     void send_held_messages();
-    void send_error(StringView text);
+    // An error that answers a message of the client has the message's request.
+    void send_error(StringView text, JsonValue request = {});
     // The page closed its view, or never showed anything in it.
     void close_for_page();
 
@@ -183,6 +195,9 @@ private:
     void handle_edit(JsonObject const&);
     void handle_paste(JsonObject const&);
     void handle_request_selection(JsonObject const&);
+    void handle_eval(JsonObject const&);
+    void did_evaluate_script(WebContentPage&, u64 request_id, bool threw, String const& json_or_message);
+    void fail_pending_requests(StringView text);
     void handle_screenshot(JsonObject const&);
     void save_screenshot(PendingScreenshot const&, Gfx::Bitmap const&);
 
@@ -259,6 +274,7 @@ private:
 
     String m_find_query;
     bool m_console_enabled { false };
+    HashMap<u64, PendingRequest> m_pending_requests;
     // The screenshot of the whole page that the page has been asked for.
     Optional<PendingScreenshot> m_pending_screenshot;
     // The page's request for the select dropdown that the client was asked about.

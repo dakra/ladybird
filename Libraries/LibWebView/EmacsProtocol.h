@@ -13,6 +13,7 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <LibGfx/Cursor.h>
@@ -65,6 +66,23 @@ constexpr size_t maximum_text_bytes = 1 * MiB;
 
 // Text made fit for the wire: valid UTF-8, with a replacement character for what is not, of a bounded length.
 WEBVIEW_API String wire_text(StringView);
+
+// A longer value of an eval is refused, as a value is never cut.
+constexpr size_t maximum_eval_value_bytes = 16 * MiB;
+constexpr i64 default_eval_timeout_in_milliseconds = 30'000;
+constexpr i64 maximum_eval_timeout_in_milliseconds = 3'600'000;
+
+// What an eval message asks for.
+struct Eval {
+    String source;
+    AK::Duration timeout;
+};
+
+// The source of an eval message that has `args` is a call of the function it names with them.
+WEBVIEW_API ErrorOr<Eval> eval_from(JsonObject const&);
+// The value of a script from its JSON, as JSON.stringify() writes it, with a replacement character for each surrogate
+// that is not part of a pair.
+WEBVIEW_API ErrorOr<JsonValue> eval_value_from_json(StringView);
 
 struct Viewport {
     Web::DevicePixelSize size;

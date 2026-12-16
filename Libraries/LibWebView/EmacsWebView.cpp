@@ -205,6 +205,13 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     on_url_change = [this](auto const&) { schedule_state(); };
     on_loading_state_change = [this](bool) { schedule_state(); };
 
+    on_load_finish = [this](URL::URL const& url) {
+        send_state();
+        auto finished = message("load_finished"sv);
+        finished.set("url"sv, wire_text(url));
+        send_latest(move(finished));
+    };
+
     on_cursor_change = [this](Gfx::Cursor const& cursor) {
         auto cursor_message = message("cursor"sv);
         cursor_message.set("cursor"sv, EmacsProtocol::css_cursor_name(cursor));
@@ -350,10 +357,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
-        if (m_pending_screenshot.has_value()) {
-            m_pending_screenshot.clear();
-            send_error("cannot take a screenshot: the page crashed"sv);
-        }
+        fail_pending_requests("the page crashed"sv);
 
         auto crashed = message("crashed"sv);
         crashed.set("reason"sv, reason == WebContentCrashReason::RejectedIPC ? "rejected_ipc"sv : "process_crash"sv);
@@ -371,6 +375,10 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
+        // A page that goes on to show the next document still takes the screenshot.
+        auto screenshot = m_pending_screenshot.has_value() && m_pending_screenshot->page == &page() ? move(m_pending_screenshot) : Optional<PendingScreenshot> {};
+        fail_pending_requests("the page went to another document"sv);
+        m_pending_screenshot = move(screenshot);
     };
 
     on_close = [this] {
@@ -385,6 +393,9 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
     on_hint_activation_finished = [this](WebContentPage& page, u64 request_id, bool clicked) {
         did_finish_hint_activation(page, request_id, clicked);
+    };
+    on_script_evaluated = [this](WebContentPage& page, u64 request_id, bool threw, String const& json_or_message) {
+        did_evaluate_script(page, request_id, threw, json_or_message);
     };
 
     on_new_web_view = [this](auto, auto, CanonicalTraversable& traversable) {
@@ -629,8 +640,15 @@ void EmacsWebView::send_latest(JsonObject message)
     if (!m_client_knows_view)
         return;
     auto type = message.get_string("type"sv).value();
-    m_held_messages.remove_first_matching([&](auto const& held) { return held.get_string("type"sv) == type; });
-    m_held_messages.append(move(message));
+    auto held = m_held_messages.find_first_index_if([&](auto const& held) { return held.get_string("type"sv) == type; });
+    if (held.has_value() && type == "state"sv) {
+        // NB: A load_finished that is held stays behind the state.
+        m_held_messages[*held] = move(message);
+    } else {
+        if (held.has_value())
+            m_held_messages.remove(*held);
+        m_held_messages.append(move(message));
+    }
     send_held_messages();
 }
 
@@ -656,15 +674,27 @@ void EmacsWebView::close_for_page()
 {
     withdraw_page_requests();
     end_hint_session(HintSessionEnd::Cancelled);
+    will_close();
     auto closed = message("view_closed"sv);
     closed.set("reason"sv, "closed"sv);
     send(closed);
     m_server.view_did_close({}, m_id);
 }
 
-void EmacsWebView::send_error(StringView text)
+void EmacsWebView::send_error(StringView text, JsonValue request)
 {
-    m_server.send_error(m_id, text);
+    m_server.send_error(m_id, text, move(request));
+}
+
+void EmacsWebView::fail_pending_requests(StringView text)
+{
+    auto requests = move(m_pending_requests);
+    for (auto& [id, pending] : requests)
+        send_error(text, move(pending.request));
+    if (m_pending_screenshot.has_value()) {
+        auto screenshot = m_pending_screenshot.release_value();
+        send_error(wire_formatted("cannot take a screenshot: {}", text), move(screenshot.request));
+    }
 }
 
 JsonObject EmacsWebView::description() const
@@ -735,8 +765,12 @@ void EmacsWebView::resend_input_method_state()
 
 void EmacsWebView::client_went_away()
 {
-    // The labels were for the client that asked for them.
+    // The labels were for the client that asked for them, as are the answers it waits for.
     end_hint_session(HintSessionEnd::Silently);
+    m_pending_requests.clear();
+    m_pending_screenshot.clear();
+    if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
+        Application::the().cancel_screenshot(*request_id);
     m_client_knows_view = false;
     m_held_messages.clear();
     m_end_of_sent_latest_messages = 0;
@@ -1105,6 +1139,8 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         handle_request_selection(object);
     } else if (type == "screenshot"sv) {
         handle_screenshot(object);
+    } else if (type == "eval"sv) {
+        handle_eval(object);
     } else if (type == "set_console"sv) {
         m_console_enabled = object.get_bool("enabled"sv).value_or(false);
         start_sending_console_output(m_console_enabled, m_console_enabled);
@@ -1115,7 +1151,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
     } else if (type == "hints_end"sv) {
         handle_hints_end(object);
     } else if (type == "request_source"sv) {
-        send_error("request_source is not supported"sv);
+        send_error("request_source is not supported"sv, echoed(object, "request"sv));
     } else if (type == "dialog_closed"sv) {
         handle_dialog_closed(object);
     } else if (type == "select_closed"sv) {
@@ -1315,14 +1351,69 @@ void EmacsWebView::handle_paste(JsonObject const& object)
 
 void EmacsWebView::handle_request_selection(JsonObject const& object)
 {
-    selected_text()->when_resolved([weak_this = make_weak_ptr<EmacsWebView>(), request = echoed(object, "request"sv)](ByteString const& text) {
-        if (!weak_this)
-            return;
-        auto selection = weak_this->message("selection"sv);
-        selection.set("request"sv, request);
-        selection.set("text"sv, wire_text(text));
-        weak_this->send(selection);
+    auto id = m_server.next_request_id();
+    m_pending_requests.set(id, PendingRequest { echoed(object, "request"sv), page(), nullptr });
+    selected_text()
+        ->when_resolved([weak_this = make_weak_ptr<EmacsWebView>(), id](ByteString const& text) {
+            auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {};
+            if (!pending.has_value())
+                return;
+            auto selection = weak_this->message("selection"sv);
+            selection.set("request"sv, pending->request);
+            selection.set("text"sv, wire_text(text));
+            weak_this->send(selection);
+        })
+        .when_rejected([weak_this = make_weak_ptr<EmacsWebView>(), id](Error const& error) {
+            if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
+                weak_this->send_error(wire_formatted("there is no selection: {}", error), pending->request);
+        });
+}
+
+void EmacsWebView::handle_eval(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    auto eval = EmacsProtocol::eval_from(object);
+    if (request.is_null() || eval.is_error()) {
+        send_error(request.is_null() ? "eval needs a request"sv : eval.error().string_literal(), request);
+        return;
+    }
+    if (!page().is_open()) {
+        send_error("the page crashed"sv, request);
+        return;
+    }
+
+    auto id = m_server.next_request_id();
+    auto timeout = Core::Timer::create_single_shot(eval.value().timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id, milliseconds = eval.value().timeout.to_milliseconds()] {
+        if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
+            weak_this->send_error(wire_formatted("the script gave no value within {} ms", milliseconds), pending->request);
     });
+    m_pending_requests.set(id, PendingRequest { move(request), page(), timeout });
+    timeout->start();
+    page().async_evaluate_script(id, eval.value().source, EmacsProtocol::maximum_eval_value_bytes);
+}
+
+void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, bool threw, String const& json_or_message)
+{
+    // NB: The answer may come after the timeout, and only the page that was asked may give it.
+    auto found = m_pending_requests.find(request_id);
+    if (found == m_pending_requests.end() || found->value.page.ptr() != &page || !found->value.timeout)
+        return;
+    auto request = move(found->value.request);
+    m_pending_requests.remove(found);
+
+    if (threw) {
+        send_error(json_or_message, move(request));
+        return;
+    }
+    auto value = EmacsProtocol::eval_value_from_json(json_or_message);
+    if (value.is_error()) {
+        send_error(wire_formatted("the value cannot be sent: {}", value.error()), move(request));
+        return;
+    }
+    auto result = message("eval_result"sv);
+    result.set("request"sv, move(request));
+    result.set("value"sv, value.release_value());
+    send(result);
 }
 
 void EmacsWebView::handle_screenshot(JsonObject const& object)
@@ -1331,6 +1422,7 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
     PendingScreenshot screenshot {
         .request = echoed(object, "request"sv),
         .path = object.get_string("path"sv).map([](auto const& path) { return path.to_byte_string(); }),
+        .page = page(),
     };
 
     if (kind == "visible"sv) {
@@ -1341,7 +1433,7 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
             frame_size = frame->size;
         }
         if (!bitmap) {
-            send_error("there is no frame to take a screenshot of"sv);
+            send_error("there is no frame to take a screenshot of"sv, screenshot.request);
             return;
         }
 
@@ -1350,7 +1442,7 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
         if (frame_rect != bitmap->rect()) {
             auto cropped = bitmap->cropped(frame_rect);
             if (cropped.is_error()) {
-                send_error(wire_formatted("cannot take a screenshot: {}", cropped.error()));
+                send_error(wire_formatted("cannot take a screenshot: {}", cropped.error()), screenshot.request);
                 return;
             }
             bitmap = cropped.release_value();
@@ -1360,11 +1452,11 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
     }
 
     if (kind != "full"sv) {
-        send_error("screenshot needs kind visible or full"sv);
+        send_error("screenshot needs kind visible or full"sv, screenshot.request);
         return;
     }
     if (m_pending_screenshot.has_value()) {
-        send_error("a screenshot is already being taken"sv);
+        send_error("a screenshot is already being taken"sv, screenshot.request);
         return;
     }
 
@@ -1374,13 +1466,13 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
 
 void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
 {
-    // NB: A crash of the page ends the request before its answer.
+    // NB: A crash or another page in the view ends the request before its answer.
     if (!m_pending_screenshot.has_value())
         return;
     auto pending = m_pending_screenshot.release_value();
 
     if (!screenshot.is_valid()) {
-        send_error("cannot take a screenshot of the whole page"sv);
+        send_error("cannot take a screenshot of the whole page"sv, pending.request);
         return;
     }
     save_screenshot(pending, *screenshot.bitmap());
@@ -1398,7 +1490,7 @@ void EmacsWebView::save_screenshot(PendingScreenshot const& screenshot, Gfx::Bit
 
     auto saved_path = save();
     if (saved_path.is_error()) {
-        send_error(wire_formatted("cannot save a screenshot: {}", saved_path.error()));
+        send_error(wire_formatted("cannot save a screenshot: {}", saved_path.error()), screenshot.request);
         return;
     }
 
