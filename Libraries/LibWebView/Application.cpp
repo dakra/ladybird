@@ -4185,6 +4185,10 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
         if (auto result = CrashReportStore::the().remove_websites_saved_since(options.since); result.is_error())
             dbgln("Unable to remove the websites of crash reports: {}", result.error());
         CrashReportOutbox::the().reports_changed();
+#if !defined(AK_OS_WINDOWS)
+        // NB: The Emacs server keeps the history that a UI would keep.
+        EmacsServer::remove_history_since(options.since);
+#endif
         did_change_history = true;
     }
 

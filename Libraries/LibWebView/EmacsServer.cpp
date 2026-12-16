@@ -9,11 +9,13 @@
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/StandardPaths.h>
+#include <LibDatabase/Database.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/EmacsProtocol.h>
 #include <LibWebView/EmacsServer.h>
 #include <LibWebView/EmacsWebView.h>
+#include <LibWebView/FaviconStore.h>
 #include <LibWebView/URL.h>
 
 #include <signal.h>
@@ -28,6 +30,10 @@ namespace WebView {
 static constexpr size_t frame_bytes_budget = 64 * MiB;
 // The downloads a welcome lists are not bounded in number, and a data: URL holds all of its download.
 static constexpr size_t maximum_download_url_bytes = 4 * KiB;
+// A browsing_history record stays well below the largest one, also when every character of its text is escaped.
+static constexpr u32 maximum_browsing_history_entries = 2000;
+static constexpr size_t maximum_history_url_bytes = 4 * KiB;
+static constexpr size_t maximum_history_title_bytes = 1 * KiB;
 
 static EmacsServer* s_the_server;
 
@@ -38,13 +44,42 @@ static JsonValue echoed(JsonObject const& object, StringView key)
     return JsonValue {};
 }
 
+// The History database of the profile, opened as the Ladybird app opens it. A database that cannot be opened or is from
+// a newer Ladybird is left as it is, and the history kept in memory instead.
+static NonnullOwnPtr<HistoryStore> create_history_store(BrowserOptions const& options)
+{
+    if (options.disable_sql_database == DisableSQLDatabase::Yes)
+        return HistoryStore::create_disabled();
+
+    auto store = [&]() -> ErrorOr<OwnPtr<HistoryStore>> {
+        // NB: The history store reads the table of the favicon store, which shares its database.
+        auto database = TRY(Database::Database::create(Application::the().profile().paths().data, "History"sv));
+        auto favicons_outcome = TRY(FaviconStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+        auto history_outcome = TRY(HistoryStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+        if (favicons_outcome != Database::MigrationOutcome::Success || history_outcome != Database::MigrationOutcome::Success)
+            return nullptr;
+        if (TRY(FaviconStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
+            return nullptr;
+        if (TRY(HistoryStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
+            return nullptr;
+        return TRY(HistoryStore::create(database));
+    }();
+    if (store.is_error())
+        dbgln("Emacs: unable to open the History database: {}", store.error());
+    else if (store.value())
+        return store.release_value().release_nonnull();
+    else
+        dbgln("Emacs: the History database is from a newer Ladybird; the history is kept in memory");
+    return HistoryStore::create();
+}
+
 ErrorOr<NonnullOwnPtr<EmacsServer>> EmacsServer::create(Core::AnonymousBuffer theme, BrowserOptions const& options)
 {
     auto kind = options.emacs_socket_path.has_value() || options.emacs_socket_activation ? EmacsTransport::Kind::Socket : EmacsTransport::Kind::Stdio;
     auto transport = TRY(EmacsTransport::create(kind));
     auto maximum_views = options.emacs_maximum_views.value_or(default_maximum_views);
     VERIFY(maximum_views >= 1 && maximum_views <= maximum_maximum_views);
-    auto server = adopt_own(*new EmacsServer(move(theme), move(transport), maximum_views));
+    auto server = adopt_own(*new EmacsServer(move(theme), move(transport), maximum_views, create_history_store(options)));
 
     // NB: Without a URL on the command line, the options hold the new tab page.
     if (!options.raw_urls.is_empty() && !options.urls.is_empty()) {
@@ -63,9 +98,10 @@ static bool signal_is_ignored(int signal_number)
     return ::sigaction(signal_number, nullptr, &action) == 0 && action.sa_handler == SIG_IGN;
 }
 
-EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport> transport, size_t maximum_views)
+EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport> transport, size_t maximum_views, NonnullOwnPtr<HistoryStore> history_store)
     : m_theme(move(theme))
     , m_transport(move(transport))
+    , m_history_store(move(history_store))
     , m_maximum_views(maximum_views)
     , m_frame_turns(frame_bytes_budget)
 {
@@ -289,6 +325,46 @@ void EmacsServer::handle_download_command(StringView type, JsonObject const& mes
     }
 }
 
+void EmacsServer::remove_history_since(UnixDateTime since)
+{
+    if (s_the_server)
+        s_the_server->m_history_store->remove_entries_accessed_since(since);
+}
+
+void EmacsServer::handle_request_browsing_history(JsonObject const& message)
+{
+    auto request = echoed(message, "request"sv);
+    if (request.is_null()) {
+        send_error({}, "request_browsing_history needs a request"sv);
+        return;
+    }
+    auto limit = message.get_u32("limit"sv);
+    if (!limit.has_value() || *limit < 1 || *limit > maximum_browsing_history_entries) {
+        send_error({}, ByteString::formatted("request_browsing_history needs a limit from 1 to {}", maximum_browsing_history_entries), request);
+        return;
+    }
+
+    JsonArray entries;
+    for (auto const& entry : m_history_store->list_entries({}, 0, *limit)) {
+        // NB: A URL that is cut cannot be loaded.
+        if (entry.url.bytes().size() > maximum_history_url_bytes)
+            continue;
+        JsonObject object;
+        object.set("url"sv, entry.url);
+        if (entry.title.has_value())
+            object.set("title"sv, EmacsProtocol::wire_text(*entry.title, maximum_history_title_bytes));
+        else
+            object.set("title"sv, JsonValue {});
+        entries.must_append(move(object));
+    }
+
+    JsonObject answer;
+    answer.set("type"sv, "browsing_history"sv);
+    answer.set("request"sv, move(request));
+    answer.set("entries"sv, move(entries));
+    send(answer);
+}
+
 void EmacsServer::client_went_away()
 {
     m_client = {};
@@ -474,6 +550,10 @@ void EmacsServer::handle_control(JsonObject const& message)
         handle_download_command(*type, message);
         return;
     }
+    if (*type == "request_browsing_history"sv) {
+        handle_request_browsing_history(message);
+        return;
+    }
 
     auto view_id = message.get_u32("view"sv);
 
@@ -571,6 +651,7 @@ void EmacsServer::handle_hello(JsonObject const& message)
     features.must_append("eval"sv);
     features.must_append("elements"sv);
     features.must_append("downloads"sv);
+    features.must_append("history"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     welcome.set("views"sv, move(views));

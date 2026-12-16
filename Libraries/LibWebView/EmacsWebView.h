@@ -195,6 +195,8 @@ private:
     virtual void insert_clipboard_item(Web::Clipboard::SystemClipboardItem) override;
     virtual ViewImplementation* create_view_for_new_tab_or_window(IsPrivate) override;
     virtual void did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const&) override;
+    virtual void did_visit_page(URL::URL const&, Optional<String> const& title, HistoryVisitTransition) override;
+    virtual void did_change_visited_page_title(URL::URL const&, String const& title) override;
 
     JsonObject message(StringView type) const;
     void send(JsonObject const&);

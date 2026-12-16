@@ -2453,6 +2453,16 @@ ViewImplementation* EmacsWebView::create_view_for_new_tab_or_window(IsPrivate is
     return view;
 }
 
+void EmacsWebView::did_visit_page(URL::URL const& url, Optional<String> const& title, HistoryVisitTransition transition)
+{
+    m_server.history_store().record_visit(url, title, UnixDateTime::now(), transition);
+}
+
+void EmacsWebView::did_change_visited_page_title(URL::URL const& url, String const& title)
+{
+    m_server.history_store().update_title(url, title);
+}
+
 void EmacsWebView::watch_blocked_popup(HeadlessWebView& popup)
 {
     auto popup_view_id = popup.view_id();

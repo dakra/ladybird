@@ -22,6 +22,7 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/HistoryStore.h>
 #include <LibWebView/Options.h>
 
 namespace WebView {
@@ -53,6 +54,11 @@ public:
     // The directory a download of the view's page is saved in, without asking the client: the one its hello named,
     // else the user's downloads directory. When that is no directory the client is told so, and there is none.
     static Optional<ByteString> download_directory(StringView name, ViewImplementation const*);
+
+    // The pages the views visit, in the History database of the profile, which the Ladybird app of the profile shares.
+    HistoryStore& history_store() { return *m_history_store; }
+    // Forgets the pages visited since then, when the server runs.
+    static void remove_history_since(UnixDateTime);
 
     // The views take turns sending frames on the connection, as EmacsFrameTurns describes. A view that may not send
     // now is told when to ask again. A turn that was given is ended, whatever the view did with it.
@@ -89,7 +95,7 @@ private:
         bool takes_popups { false };
     };
 
-    EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport>, size_t maximum_views);
+    EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport>, size_t maximum_views, NonnullOwnPtr<HistoryStore>);
 
     void handle_control(JsonObject const&);
     void handle_hello(JsonObject const&);
@@ -103,6 +109,8 @@ private:
     JsonObject download_description(FileDownloader::Download const&) const;
     void handle_download_command(StringView type, JsonObject const&);
 
+    void handle_request_browsing_history(JsonObject const&);
+
     EmacsWebView* view_with_id(Optional<u32>);
     EmacsWebView* view_of(ViewImplementation const*);
     EmacsWebView& create_view(Web::DevicePixelSize, double device_pixel_ratio, Optional<CanonicalTraversable&> = {});
@@ -113,6 +121,8 @@ private:
 
     Core::AnonymousBuffer m_theme;
     NonnullOwnPtr<EmacsTransport> m_transport;
+    // NB: The views record their visits here until they are destroyed.
+    NonnullOwnPtr<HistoryStore> m_history_store;
     size_t m_maximum_views { default_maximum_views };
     Vector<NonnullOwnPtr<EmacsWebView>> m_views;
     // The views their pages closed, which go once the callbacks they are closed from have returned.
