@@ -77,10 +77,10 @@ void append_frame_header(ByteBuffer& buffer, FrameHeader const& header)
     VERIFY(buffer.size() - size_before == frame_header_size);
 }
 
-String wire_text(StringView text)
+String wire_text(StringView text, size_t maximum_bytes)
 {
-    if (text.length() > maximum_text_bytes) {
-        auto length = maximum_text_bytes;
+    if (text.length() > maximum_bytes) {
+        auto length = maximum_bytes;
         while (length > 0 && (static_cast<u8>(text[length]) & 0xc0) == 0x80)
             --length;
         text = text.substring_view(0, length);

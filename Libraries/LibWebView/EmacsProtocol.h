@@ -65,7 +65,7 @@ constexpr double maximum_device_pixel_ratio = 8.0;
 constexpr size_t maximum_text_bytes = 1 * MiB;
 
 // Text made fit for the wire: valid UTF-8, with a replacement character for what is not, of a bounded length.
-WEBVIEW_API String wire_text(StringView);
+WEBVIEW_API String wire_text(StringView, size_t maximum_bytes = maximum_text_bytes);
 
 // A longer value of an eval is refused, as a value is never cut.
 constexpr size_t maximum_eval_value_bytes = 16 * MiB;

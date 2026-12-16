@@ -8,6 +8,8 @@
 #include <AK/StringBuilder.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/StandardPaths.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/EmacsProtocol.h>
 #include <LibWebView/EmacsServer.h>
@@ -24,6 +26,8 @@ namespace WebView {
 // something is now are held back. With at most one frame record beyond it, the connection holds well below what makes
 // the transport give up on a client.
 static constexpr size_t frame_bytes_budget = 64 * MiB;
+// The downloads a welcome lists are not bounded in number, and a data: URL holds all of its download.
+static constexpr size_t maximum_download_url_bytes = 4 * KiB;
 
 static EmacsServer* s_the_server;
 
@@ -122,24 +126,167 @@ EmacsServer::~EmacsServer()
 
 // NB: A download that is not a view's own, such as one of a window that is not shown, is the only view's if there is
 //     one view.
-void EmacsServer::did_block_download(StringView name, ViewImplementation const* requesting_view)
+EmacsWebView* EmacsServer::view_of(ViewImplementation const* requesting_view)
 {
-    dbgln("Emacs: blocked the download of '{}'", name);
+    for (auto& view : m_views) {
+        if (view.ptr() == requesting_view)
+            return view.ptr();
+    }
+    if (m_views.size() == 1)
+        return m_views.first().ptr();
+    return nullptr;
+}
+
+Optional<ByteString> EmacsServer::download_directory(StringView name, ViewImplementation const* requesting_view)
+{
     if (!s_the_server)
-        return;
-    for (auto& view : s_the_server->m_views) {
-        if (view.ptr() == requesting_view) {
-            view->did_block_download(name);
-            return;
+        return {};
+    auto& server = *s_the_server;
+
+    // A window that is not shown downloads nothing.
+    if (requesting_view) {
+        for (auto& opener : server.m_views) {
+            if (opener->has_hidden_window(*requesting_view)) {
+                server.send_error(opener->id(), ByteString::formatted("download blocked: {}", name));
+                return {};
+            }
         }
     }
-    if (s_the_server->m_views.size() == 1) {
-        s_the_server->m_views.first()->did_block_download(name);
+
+    auto* view = server.view_of(requesting_view);
+
+    auto directory = server.m_download_directory.value_or_lazy_evaluated([] { return Core::StandardPaths::downloads_directory(); });
+    if (directory == "~"sv || directory.starts_with("~/"sv))
+        directory = ByteString::formatted("{}{}", Core::StandardPaths::home_directory(), directory.substring_view(1));
+    if (!directory.starts_with('/') || !FileSystem::is_directory(directory)) {
+        dbgln("Emacs: no directory {} for the download of '{}'", directory, name);
+        auto text = ByteString::formatted("download failed: {}: no directory {}", name, directory);
+        server.send_error(view ? Optional<u32> { view->id() } : Optional<u32> {}, text);
+        if (view)
+            view->did_start_download();
+        return {};
+    }
+
+    server.m_view_of_next_download = view ? Optional<u32> { view->id() } : Optional<u32> {};
+    return directory;
+}
+
+static StringView download_status_name(FileDownloader::DownloadStatus status)
+{
+    switch (status) {
+    case FileDownloader::DownloadStatus::InProgress:
+        return "in_progress"sv;
+    case FileDownloader::DownloadStatus::Paused:
+        return "paused"sv;
+    case FileDownloader::DownloadStatus::Completed:
+        return "completed"sv;
+    case FileDownloader::DownloadStatus::Canceled:
+        return "canceled"sv;
+    case FileDownloader::DownloadStatus::Failed:
+        return "failed"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+JsonObject EmacsServer::download_description(FileDownloader::Download const& download) const
+{
+    JsonObject description;
+    description.set("id"sv, download.id);
+    if (auto view_id = m_download_views.get(download.id); view_id.has_value())
+        description.set("view"sv, *view_id);
+    else
+        description.set("view"sv, JsonValue {});
+    description.set("url"sv, EmacsProtocol::wire_text(download.url.serialize(), maximum_download_url_bytes));
+    description.set("name"sv, EmacsProtocol::wire_text(download.destination.basename()));
+    description.set("path"sv, EmacsProtocol::wire_text(download.destination.string()));
+    description.set("status"sv, download_status_name(download.status));
+    description.set("received"sv, download.downloaded_size);
+    if (download.total_size.has_value())
+        description.set("total"sv, *download.total_size);
+    else
+        description.set("total"sv, JsonValue {});
+    description.set("resumable"sv, download.can_resume);
+    if (download.status == FileDownloader::DownloadStatus::Failed && download.error.has_value())
+        description.set("error"sv, EmacsProtocol::wire_text(*download.error));
+    else
+        description.set("error"sv, JsonValue {});
+    return description;
+}
+
+void EmacsServer::download_added(FileDownloader::Download const& download)
+{
+    auto view_id = m_view_of_next_download;
+    m_view_of_next_download = {};
+    if (view_id.has_value())
+        m_download_views.set(download.id, *view_id);
+
+    auto message = download_description(download);
+    message.set("type"sv, "download"sv);
+    send(message);
+
+    if (auto* view = view_with_id(view_id))
+        view->did_start_download();
+}
+
+void EmacsServer::download_updated(FileDownloader::Download const& download)
+{
+    auto message = download_description(download);
+    message.set("type"sv, "download"sv);
+    send(message);
+}
+
+void EmacsServer::download_removed(u64 id, IsPrivate)
+{
+    m_download_views.remove(id);
+    JsonObject message;
+    message.set("type"sv, "download_removed"sv);
+    message.set("id"sv, id);
+    send(message);
+}
+
+void EmacsServer::handle_download_command(StringView type, JsonObject const& message)
+{
+    auto& file_downloader = Application::the().file_downloader();
+    if (type == "clear_downloads"sv) {
+        (void)file_downloader.prune_inactive_downloads(IsPrivate::No);
         return;
     }
-    StringBuilder text;
-    text.appendff("download blocked: {}", name);
-    s_the_server->send_error({}, text.string_view());
+
+    auto id = message.get_u64("id"sv);
+    if (!id.has_value()) {
+        send_error({}, ByteString::formatted("{} needs an id", type));
+        return;
+    }
+    auto download = file_downloader.download(*id);
+    if (!download.has_value()) {
+        send_error({}, ByteString::formatted("no download {}", *id));
+        return;
+    }
+
+    // NB: The download that changes is sent to the client as it changes.
+    if (type == "pause_download"sv) {
+        if (download->status != FileDownloader::DownloadStatus::InProgress || !download->can_resume)
+            send_error({}, ByteString::formatted("download {} cannot be paused", *id));
+        else
+            file_downloader.pause_download(*id);
+    } else if (type == "resume_download"sv) {
+        if (download->status != FileDownloader::DownloadStatus::Paused) {
+            send_error({}, ByteString::formatted("download {} is not paused", *id));
+        } else {
+            file_downloader.resume_download(*id);
+            // NB: A resume that starts again from the first byte says nothing until the response arrives.
+            if (auto resumed = file_downloader.download(*id); resumed.has_value()) {
+                auto description = download_description(*resumed);
+                description.set("type"sv, "download"sv);
+                send(description);
+            }
+        }
+    } else {
+        if (!FileDownloader::status_is_active(download->status))
+            send_error({}, ByteString::formatted("download {} is over", *id));
+        else
+            file_downloader.cancel_download(*id);
+    }
 }
 
 void EmacsServer::client_went_away()
@@ -323,6 +470,10 @@ void EmacsServer::handle_control(JsonObject const& message)
         handle_close_view(message);
         return;
     }
+    if (type->is_one_of("pause_download"sv, "resume_download"sv, "cancel_download"sv, "clear_downloads"sv)) {
+        handle_download_command(*type, message);
+        return;
+    }
 
     auto view_id = message.get_u32("view"sv);
 
@@ -383,6 +534,9 @@ void EmacsServer::handle_hello(JsonObject const& message)
     m_client.uses_shared_memory = message.get_bool("shm"sv).value_or(false);
     m_client.takes_popups = message.get_bool("popups"sv).value_or(false);
     m_client.hello_done = true;
+    m_download_directory = {};
+    if (auto directory = message.get_string("download_directory"sv); directory.has_value())
+        m_download_directory = directory->to_byte_string();
 
     dbgln("Emacs: client '{}' connected over {}", message.get_string("client"sv).value_or({}), m_transport->kind() == EmacsTransport::Kind::Stdio ? "stdio"sv : "a socket"sv);
 
@@ -416,9 +570,14 @@ void EmacsServer::handle_hello(JsonObject const& message)
     features.must_append("hints"sv);
     features.must_append("eval"sv);
     features.must_append("elements"sv);
+    features.must_append("downloads"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     welcome.set("views"sv, move(views));
+    JsonArray downloads;
+    for (auto const& download : Application::the().file_downloader().downloads())
+        downloads.must_append(download_description(download));
+    welcome.set("downloads"sv, move(downloads));
     send(welcome);
 
     for (auto& view : m_views)

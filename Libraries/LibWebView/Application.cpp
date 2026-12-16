@@ -4017,10 +4017,13 @@ static LexicalPath unique_download_path(ByteString const& downloads_directory, S
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file, ViewImplementation const* view) const
 {
 #if !defined(AK_OS_WINDOWS)
-    // The Emacs client is not asked where to save, so a page gets to save nothing.
+    // The Emacs client is told about a download, not asked where to save it.
     if (browser_options().headless_mode == HeadlessMode::Emacs) {
-        EmacsServer::did_block_download(Web::sanitize_suggested_download_filename(file), view);
-        return Error::from_errno(ECANCELED);
+        auto name = Web::sanitize_suggested_download_filename(file);
+        auto directory = EmacsServer::download_directory(name.bytes_as_string_view(), view);
+        if (!directory.has_value())
+            return Error::from_errno(ECANCELED);
+        return unique_download_path(*directory, name);
     }
 #endif
 

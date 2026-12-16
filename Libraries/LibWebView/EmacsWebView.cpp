@@ -681,10 +681,8 @@ void EmacsWebView::send_held_messages()
     m_end_of_sent_latest_messages = m_server.end_of_stream();
 }
 
-void EmacsWebView::did_block_download(StringView name)
+void EmacsWebView::did_start_download()
 {
-    send_error(wire_formatted("download blocked: {}", name));
-    // A window whose first navigation is a download has nothing to show.
     if (m_opened_by_page && !m_active_document_id.has_value())
         close_for_page();
 }

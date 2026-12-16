@@ -8,6 +8,8 @@
 
 #include <AK/Badge.h>
 #include <AK/ByteBuffer.h>
+#include <AK/ByteString.h>
+#include <AK/HashMap.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NonnullOwnPtr.h>
@@ -18,6 +20,7 @@
 #include <LibWebView/EmacsFrameTurns.h>
 #include <LibWebView/EmacsTransport.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Options.h>
 
@@ -27,7 +30,7 @@ class EmacsWebView;
 
 // The Emacs headless mode: one client at a time on a transport, and the views it shows. The server keeps running, and
 // the views keep their pages, while no client is connected.
-class WEBVIEW_API EmacsServer {
+class WEBVIEW_API EmacsServer final : public FileDownloaderObserver {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
@@ -35,7 +38,7 @@ public:
     static constexpr size_t maximum_maximum_views = 64;
 
     static ErrorOr<NonnullOwnPtr<EmacsServer>> create(Core::AnonymousBuffer theme, BrowserOptions const&);
-    ~EmacsServer();
+    virtual ~EmacsServer() override;
 
     // Whether a client has finished its handshake, so that it can be sent messages and frames.
     bool has_ready_client() const { return m_transport->has_client() && m_client.hello_done; }
@@ -47,8 +50,9 @@ public:
     void send_record(ByteBuffer&&);
     void send_error(Optional<u32> view, StringView text, JsonValue request = {});
 
-    // Pages save nothing in this mode, as the client is not asked where to. The client is told what was not saved.
-    static void did_block_download(StringView name, ViewImplementation const*);
+    // The directory a download of the view's page is saved in, without asking the client: the one its hello named,
+    // else the user's downloads directory. When that is no directory the client is told so, and there is none.
+    static Optional<ByteString> download_directory(StringView name, ViewImplementation const*);
 
     // The views take turns sending frames on the connection, as EmacsFrameTurns describes. A view that may not send
     // now is told when to ask again. A turn that was given is ended, whatever the view did with it.
@@ -92,7 +96,15 @@ private:
     void handle_create_view(JsonObject const&);
     void handle_close_view(JsonObject const&);
 
+    // ^FileDownloaderObserver
+    virtual void download_added(FileDownloader::Download const&) override;
+    virtual void download_updated(FileDownloader::Download const&) override;
+    virtual void download_removed(u64 id, IsPrivate) override;
+    JsonObject download_description(FileDownloader::Download const&) const;
+    void handle_download_command(StringView type, JsonObject const&);
+
     EmacsWebView* view_with_id(Optional<u32>);
+    EmacsWebView* view_of(ViewImplementation const*);
     EmacsWebView& create_view(Web::DevicePixelSize, double device_pixel_ratio, Optional<CanonicalTraversable&> = {});
     void remove_view(u32 view_id);
     void connection_wrote();
@@ -110,6 +122,11 @@ private:
     u64 m_next_request_id { 1 };
     u64 m_screenshots_taken { 0 };
     ClientState m_client;
+    // The directory for downloads that the last hello named, which stays when its client goes away.
+    Optional<ByteString> m_download_directory;
+    // The view whose page asked where to save the download that is added next, and the views of the downloads.
+    Optional<u32> m_view_of_next_download;
+    HashMap<u64, u32> m_download_views;
     Vector<int> m_signal_handler_ids;
 };
 

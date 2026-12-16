@@ -63,7 +63,17 @@ public:
         fail_element_requests("the view is closed"sv);
     }
 
-    void did_block_download(StringView name);
+    // A window whose first navigation is a download has nothing to show, and closes.
+    void did_start_download();
+    // A window that the page, or a window it opened, opened without a view, until it is closed.
+    bool has_hidden_window(ViewImplementation const& view) const
+    {
+        for (auto const& child : m_child_web_views) {
+            if (child.ptr() == &view)
+                return true;
+        }
+        return false;
+    }
     void did_get_opened_by_page() { m_opened_by_page = true; }
 
     void handle_message(StringView type, JsonObject const&);
