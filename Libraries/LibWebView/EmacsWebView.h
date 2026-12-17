@@ -54,6 +54,8 @@ public:
     // and the status of its response when it was made from one.
     Optional<String> load_error() const;
     Optional<u16> response_status() const;
+    // How the view is, for an answer to a control connection, which gets no state messages.
+    void add_state_to(JsonObject&) const;
     // The client cannot map the segment of this view, or of another one: frames take the stream from now on.
     void client_cannot_use_shared_memory();
     void client_stopped_using_shared_memory();
@@ -273,6 +275,7 @@ private:
     void handle_request_source(JsonObject const&);
     void did_get_document_source(WebContentPage&, u64 request_id, bool failed, String const& source_or_message);
     void fail_pending_requests(StringView text);
+    void fail_requests_that_a_dialog_holds_up();
     // Forgets what a control connection asked for, or without one the client.
     void drop_requests_from(Optional<u64> control_connection);
     void handle_element_request(StringView type, JsonObject const&);
@@ -381,6 +384,7 @@ private:
     };
     Optional<HeldUpWait> m_held_up_wait;
     MonotonicTime m_dialog_opened_at { MonotonicTime::now() };
+    RefPtr<Core::Timer> m_dialog_grace_timer;
     u64 m_loads_begun { 0 };
     // The screenshot that the page has been asked for.
     Optional<PendingScreenshot> m_pending_screenshot;

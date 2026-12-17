@@ -405,11 +405,19 @@ bool EmacsServer::send(JsonObject const& message)
 {
     auto request = message.get("request"sv);
     if (auto connection = request.has_value() ? control_connection_of(*request) : Optional<u64> {}; connection.has_value()) {
-        auto answer = message;
-        answer.remove("request"sv);
-        if (auto own_request = request->as_object().get("request"sv); own_request.has_value())
-            answer.set("request"sv, *own_request);
-        auto record = EmacsProtocol::encode_control_record(answer);
+        auto encoded = [&](bool with_state) {
+            auto answer = message;
+            answer.remove("request"sv);
+            if (auto own_request = request->as_object().get("request"sv); own_request.has_value())
+                answer.set("request"sv, *own_request);
+            if (auto const* view = with_state ? view_with_id(answer.get_u32("view"sv)) : nullptr)
+                view->add_state_to(answer);
+            return EmacsProtocol::encode_control_record(answer);
+        };
+        auto record = encoded(true);
+        // NB: The state of the view can be what makes an answer too long for a record.
+        if (record.is_error())
+            record = encoded(false);
         if (record.is_error()) {
             dbgln("Emacs: dropping a '{}' message to a control connection that does not fit a record", message.get_string("type"sv).value_or({}));
             return false;
@@ -703,11 +711,7 @@ void EmacsServer::handle_request_views(JsonObject const& message)
     for (auto const& view : m_views) {
         auto description = view->description();
         description.set("visible"sv, view->is_visible_to_client());
-        description.set("dialog"sv, view->open_dialog_message());
-        if (auto status = view->response_status(); status.has_value())
-            description.set("status"sv, *status);
-        if (auto error = view->load_error(); error.has_value())
-            description.set("load_error"sv, error.release_value());
+        view->add_state_to(description);
         views.must_append(move(description));
     }
     JsonObject answer;
@@ -791,6 +795,7 @@ JsonObject EmacsServer::welcome() const
         features.must_append("control"sv);
     features.must_append("click_load"sv);
     features.must_append("load_result"sv);
+    features.must_append("answer_state"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;
@@ -838,11 +843,12 @@ void EmacsServer::handle_create_view(JsonObject const& message)
     created.set("type"sv, "view_created"sv);
     if (!request.is_null())
         created.set("request"sv, request);
-    send(created);
 
-    // The load starts before the first state goes out, so that state says the view is loading.
+    // The load starts before the first state goes out, so that state says the view is loading, and before the answer:
+    // the one to a control connection has the state of the view when it is sent.
     if (url.has_value())
         view.load_from_browser_ui(*url);
+    send(created);
     if (is_for_client || has_ready_client())
         view.client_changed();
 }

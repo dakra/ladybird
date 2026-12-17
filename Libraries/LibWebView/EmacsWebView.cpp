@@ -73,6 +73,11 @@ static constexpr size_t maximum_favicon_bytes = 1 * MiB;
 
 static constexpr auto popup_url_timeout = AK::Duration::from_seconds(2);
 
+// A dialog is answered at once by a client that shows it without asking, as Emacs does with an alert. One that is still
+// open after this time holds the page up until somebody answers it.
+static constexpr auto dialog_answer_grace = AK::Duration::from_milliseconds(300);
+static constexpr auto dialog_in_the_way = "a dialog holds the page up; dialog_closed answers it"sv;
+
 // These make text fit for the wire: valid UTF-8, with a replacement character for what is not, of a bounded length.
 static String wire_text(StringView text)
 {
@@ -767,6 +772,18 @@ Optional<u16> EmacsWebView::response_status() const
     if (!has_traversable())
         return {};
     return traversable().active_document().response_status();
+}
+
+void EmacsWebView::add_state_to(JsonObject& answer) const
+{
+    answer.set("url"sv, wire_text(displayed_url()));
+    answer.set("title"sv, wire_text(title()));
+    answer.set("loading"sv, is_loading());
+    answer.set("dialog"sv, open_dialog_message());
+    if (auto status = response_status(); status.has_value())
+        answer.set("status"sv, *status);
+    if (auto error = load_error(); error.has_value())
+        answer.set("load_error"sv, error.release_value());
 }
 
 JsonObject EmacsWebView::description() const
@@ -1480,6 +1497,11 @@ void EmacsWebView::handle_eval(JsonObject const& object)
         send_error(request.is_null() ? "eval needs a request"sv : eval.error().string_literal(), request);
         return;
     }
+    // NB: A page that shows a dialog runs no script.
+    if (EmacsServer::control_connection_of(request).has_value() && dialog_that_holds_the_page_up().has_value()) {
+        send_error(dialog_in_the_way, move(request));
+        return;
+    }
     auto id = add_pending_request(PendingRequestKind::Eval, move(request), eval.value().timeout, "the script gave no value"sv);
     if (id.has_value())
         page().async_evaluate_script(*id, eval.value().source, eval.value().print, EmacsProtocol::maximum_eval_value_bytes);
@@ -1610,6 +1632,11 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
         screenshot.visible_size = m_viewport_size.to_type<int>();
     }
 
+    // NB: A page that shows a dialog paints nothing.
+    if (EmacsServer::control_connection_of(screenshot.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
+        send_error(dialog_in_the_way, screenshot.request);
+        return;
+    }
     if (m_pending_screenshot.has_value()) {
         send_error("a screenshot is already being taken"sv, screenshot.request);
         return;
@@ -2160,9 +2187,6 @@ bool EmacsWebView::load_is_under_way(Optional<u64> loads_before) const
     return is_loading() && loads_before != m_loads_begun;
 }
 
-// A dialog is answered at once by a client that shows it without asking, as Emacs does with an alert. One that is still
-// open after this time holds the page up until somebody answers it.
-static constexpr auto dialog_answer_grace = AK::Duration::from_milliseconds(300);
 Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
 {
     if (MonotonicTime::now() - m_dialog_opened_at < dialog_answer_grace)
@@ -2172,6 +2196,27 @@ Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
             return request.id;
     }
     return {};
+}
+
+// A control connection is told of the dialog, which it can answer, where the client's request waits for the user. The
+// page runs no script and paints nothing for a screenshot until then.
+void EmacsWebView::fail_requests_that_a_dialog_holds_up()
+{
+    if (!dialog_that_holds_the_page_up().has_value())
+        return;
+    Vector<u64> held_up;
+    for (auto const& [id, pending] : m_pending_requests) {
+        if (pending.kind == PendingRequestKind::Eval && EmacsServer::control_connection_of(pending.request).has_value())
+            held_up.append(id);
+    }
+    for (auto id : held_up) {
+        if (auto pending = m_pending_requests.take(id); pending.has_value())
+            send_error(dialog_in_the_way, move(pending->request));
+    }
+    if (m_pending_screenshot.has_value() && EmacsServer::control_connection_of(m_pending_screenshot->request).has_value()) {
+        if (auto screenshot = take_pending_screenshot(); screenshot.has_value())
+            send_error(dialog_in_the_way, move(screenshot->request));
+    }
 }
 
 void EmacsWebView::ask_about_element(u64 id)
@@ -2199,7 +2244,8 @@ void EmacsWebView::ask_about_element(u64 id)
         }
         if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value()) {
             if (is_wait_for_load) {
-                finish_element_request(id, "a dialog holds the page up"_string);
+                auto is_for_control_connection = EmacsServer::control_connection_of(element.request).has_value();
+                finish_element_request(id, is_for_control_connection ? MUST(String::from_utf8(dialog_in_the_way)) : "a dialog holds the page up"_string);
                 return;
             }
             // NB: Of two clicks that the dialog holds up, the later one is kept, unless the first has missed.
@@ -2274,6 +2320,10 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         return;
     }
     if (status.is_one_of("missing"sv, "hidden"sv, "disabled"sv, "read_only"sv, "covered"sv, "dialog"sv, "paused"sv)) {
+        if (status == "dialog"sv && EmacsServer::control_connection_of(element.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
+            finish_element_request(*id, MUST(String::from_utf8(dialog_in_the_way)));
+            return;
+        }
         element.obstacle = move(status);
         element.retry->start();
         return;
@@ -2390,8 +2440,17 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
 
     send(request);
     m_open_requests.append({ id, kind, move(request) });
-    if (kind == RequestKind::Dialog)
+    if (kind == RequestKind::Dialog) {
         m_dialog_opened_at = MonotonicTime::now();
+        if (!m_dialog_grace_timer) {
+            // NB: The margin makes the dialog hold the page up when the timer fires.
+            m_dialog_grace_timer = Core::Timer::create_single_shot(dialog_answer_grace + AK::Duration::from_milliseconds(20), [weak_this = make_weak_ptr<EmacsWebView>()] {
+                if (weak_this)
+                    weak_this->fail_requests_that_a_dialog_holds_up();
+            });
+        }
+        m_dialog_grace_timer->restart();
+    }
     return id;
 }
 
