@@ -77,6 +77,8 @@ static constexpr size_t maximum_kept_console_messages = 1000;
 static constexpr size_t maximum_kept_console_bytes = 4 * MiB;
 static constexpr size_t maximum_console_url_bytes = 2048;
 static constexpr u64 default_console_messages_limit = 100;
+// How many requests of a page the view knows at a time, to name the one that fails.
+static constexpr size_t maximum_known_page_requests = 1000;
 // NB: The latest message is always kept.
 static_assert(maximum_text_bytes + 2 * maximum_console_url_bytes <= maximum_kept_console_bytes);
 
@@ -386,9 +388,41 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
             keep_console_message(move(kept));
     };
 
+    // A resource that the page asked for and did not get is an error in its console, as in other browsers.
+    on_network_request_started = [this](u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const&, ByteBuffer, Optional<String> initiator_type, String, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority) {
+        forget_requests_of_another_page();
+        // NB: A process that connects anew for its requests numbers them from the start.
+        m_page_requests.remove(request_id);
+        if (is_navigation_request)
+            return;
+        // NB: A request that the page gives up, as with abort() or by going to another page, has no end.
+        if (m_page_requests.size() >= maximum_known_page_requests)
+            m_page_requests.take_first();
+        // NB: What the parser asks for ahead of the elements has no initiator type, as a few other requests.
+        m_page_requests.set(request_id, { EmacsProtocol::wire_text(ByteString::formatted("{} {}", method, url), maximum_console_url_bytes), !initiator_type.has_value() });
+    };
+    on_network_response_headers_received = [this](u64 request_id, u32 status_code, Optional<String> const& reason_phrase, Vector<HTTP::Header> const&, Requests::CacheState) {
+        if (status_code < 400)
+            return;
+        auto request = m_page_requests.take(request_id);
+        if (!request.has_value())
+            return;
+        if (reason_phrase.has_value() && !reason_phrase->is_empty())
+            keep_failed_request(*request, ByteString::formatted("{} ({})", status_code, *reason_phrase));
+        else
+            keep_failed_request(*request, ByteString::number(status_code));
+    };
+    on_network_request_finished = [this](u64 request_id, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error) {
+        auto request = m_page_requests.take(request_id);
+        if (request.has_value() && network_error.has_value())
+            keep_failed_request(*request, ByteString::formatted("failed: {}", Requests::network_error_to_string(*network_error)));
+    };
+
     on_web_content_crashed = [this](WebContentCrashReason reason) {
         // Nothing is left of the page that asked.
         withdraw_page_requests();
+        m_page_requests.clear();
+        m_requests_failed_ahead.clear();
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
@@ -404,12 +438,14 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
 
     on_top_level_navigation_commit = [this] {
+        forget_requests_of_another_page();
         // What a document asked is over once another document takes its place.
         auto document_id = traversable().active_document().id();
         if (m_active_document_id == document_id)
             return;
         m_active_document_id = document_id;
         withdraw_page_requests();
+        m_requests_failed_ahead.clear();
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
@@ -1618,6 +1654,39 @@ void EmacsWebView::keep_console_message(ConsoleMessage kept)
         send_to_client(m_console_messages.last());
         m_console_messages_sent_to_client = m_console_message_count;
     }
+}
+
+// The page of another process numbers its requests anew. None of its requests has been seen when it comes to display
+// the view.
+void EmacsWebView::forget_requests_of_another_page()
+{
+    if (m_page_of_requests == &page())
+        return;
+    m_page_of_requests = &page();
+    m_page_requests.clear();
+    m_requests_failed_ahead.clear();
+}
+
+void EmacsWebView::keep_failed_request(PageRequest const& request, StringView how)
+{
+    // NB: An element asks again for what the parser asked for ahead of it and did not get, unless the cache of the page
+    //     has that answer, and asks itself while the parser's request is on its way. The two requests fail as one.
+    if (request.asked_ahead) {
+        if (m_requests_failed_ahead.size() >= maximum_known_page_requests)
+            m_requests_failed_ahead.take_first();
+        m_requests_failed_ahead.set(request.text);
+    } else if (m_requests_failed_ahead.remove(request.text)) {
+        return;
+    } else {
+        m_page_requests.remove_all_matching([&](auto, auto const& other) { return other.asked_ahead && other.text == request.text; });
+    }
+
+    ConsoleMessage kept;
+    kept.level = "error"sv;
+    kept.text = wire_formatted("{} {}", request.text, how);
+    kept.time = UnixDateTime::now();
+    kept.url = console_url(url());
+    keep_console_message(move(kept));
 }
 
 void EmacsWebView::send_to_client(ConsoleMessage const& kept)

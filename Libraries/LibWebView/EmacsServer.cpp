@@ -799,6 +799,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("load_result"sv);
     features.must_append("answer_state"sv);
     features.must_append("console_messages"sv);
+    features.must_append("console_load_errors"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

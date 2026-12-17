@@ -390,6 +390,15 @@ private:
         }
     };
     void keep_console_message(ConsoleMessage);
+    // A request of the page that has not ended.
+    struct PageRequest {
+        // Its method and URL.
+        String text;
+        // Whether it has no initiator type, as when the parser asks ahead of the element that needs the answer.
+        bool asked_ahead { false };
+    };
+    void forget_requests_of_another_page();
+    void keep_failed_request(PageRequest const&, StringView how);
     void send_to_client(ConsoleMessage const&);
     void send_kept_console_messages_to_client();
 
@@ -403,6 +412,12 @@ private:
     u64 m_console_error_count { 0 };
     // The number of the last message that a client has been sent.
     u64 m_console_messages_sent_to_client { 0 };
+    // By the number that the process of the page gave the request, the oldest first.
+    OrderedHashMap<u64, PageRequest> m_page_requests;
+    // The requests of the document that failed when the parser asked ahead, the oldest first.
+    OrderedHashTable<String> m_requests_failed_ahead;
+    // The page that made them.
+    WebContentPage const* m_page_of_requests { nullptr };
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
     // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
