@@ -92,6 +92,17 @@ ErrorOr<NonnullOwnPtr<EmacsServer>> EmacsServer::create(Core::AnonymousBuffer th
     return server;
 }
 
+// The requests of the messages of control connections are replaced with objects that also name the connection, for the
+// time the server handles them.
+static constexpr auto control_connection_key = "control_connection"sv;
+
+Optional<u64> EmacsServer::control_connection_of(JsonValue const& request)
+{
+    if (!request.is_object())
+        return {};
+    return request.as_object().get_u64(control_connection_key);
+}
+
 static bool signal_is_ignored(int signal_number)
 {
     struct sigaction action {};
@@ -138,6 +149,15 @@ EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTranspo
 
     m_transport->on_wrote = [this] {
         connection_wrote();
+    };
+
+    m_transport->on_control_connection_message = [this](u64 connection, JsonObject const& message) {
+        handle_control_connection_message(connection, message);
+    };
+
+    m_transport->on_control_connection_closed = [this](u64 connection) {
+        for (auto& view : m_views)
+            view->control_connection_closed(connection);
     };
 
     for (auto signal_number : { SIGINT, SIGTERM, SIGHUP }) {
@@ -383,6 +403,21 @@ void EmacsServer::shut_down()
 
 bool EmacsServer::send(JsonObject const& message)
 {
+    auto request = message.get("request"sv);
+    if (auto connection = request.has_value() ? control_connection_of(*request) : Optional<u64> {}; connection.has_value()) {
+        auto answer = message;
+        answer.remove("request"sv);
+        if (auto own_request = request->as_object().get("request"sv); own_request.has_value())
+            answer.set("request"sv, *own_request);
+        auto record = EmacsProtocol::encode_control_record(answer);
+        if (record.is_error()) {
+            dbgln("Emacs: dropping a '{}' message to a control connection that does not fit a record", message.get_string("type"sv).value_or({}));
+            return false;
+        }
+        m_transport->send_record_to_control_connection(*connection, record.release_value());
+        return true;
+    }
+
     auto record = EmacsProtocol::encode_control_record(message);
     if (record.is_error()) {
         dbgln("Emacs: dropping a '{}' message that does not fit a record", message.get_string("type"sv).value_or({}));
@@ -527,6 +562,11 @@ void EmacsServer::handle_control(JsonObject const& message)
         return;
     }
 
+    // NB: Only a message of a control connection names one there.
+    if (auto request = message.get("request"sv); request.has_value() && control_connection_of(*request).has_value()) {
+        send_error({}, "a request is an integer"sv);
+        return;
+    }
     if (*type == "ping"sv) {
         JsonObject pong;
         pong.set("type"sv, "pong"sv);
@@ -554,6 +594,10 @@ void EmacsServer::handle_control(JsonObject const& message)
         handle_request_browsing_history(message);
         return;
     }
+    if (*type == "request_views"sv) {
+        handle_request_views(message);
+        return;
+    }
 
     auto view_id = message.get_u32("view"sv);
 
@@ -579,7 +623,7 @@ void EmacsServer::handle_control(JsonObject const& message)
         "mouse"sv, "key"sv, "text"sv, "set_viewport"sv, "set_visibility"sv, "set_focus"sv, "load"sv, "load_html"sv,
         "reload"sv, "stop"sv, "history"sv, "zoom"sv, "find"sv, "find_step"sv, "edit"sv, "paste"sv,
         "request_selection"sv, "screenshot"sv, "eval"sv, "complete"sv, "click"sv, "fill"sv, "wait_for"sv,
-        "set_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv, "hints_end"sv
+        "wait_for_load"sv, "set_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv, "hints_end"sv
     };
     if (type->starts_with_bytes("hints"sv) && commands.contains_slow(type->bytes_as_string_view())) {
         // NB: An error that answers a hints message names the session it did.
@@ -594,6 +638,79 @@ void EmacsServer::handle_control(JsonObject const& message)
     } else if (commands.contains_slow(type->bytes_as_string_view())) {
         send_error(view_id, "unknown view"sv, echoed(message, "request"sv));
     }
+}
+
+void EmacsServer::handle_control_connection_message(u64 connection, JsonObject const& message)
+{
+    auto type = message.get_string("type"sv).value_or({});
+    JsonObject request;
+    request.set(control_connection_key, connection);
+    if (type == "control_hello"sv) {
+        dbgln("Emacs: control connection of '{}'", message.get_string("client"sv).value_or({}));
+        auto answer = welcome();
+        answer.set("request"sv, move(request));
+        send(answer);
+        return;
+    }
+    auto own_request = echoed(message, "request"sv);
+    if (own_request.is_null()) {
+        send_error({}, "a message of a control connection needs a request"sv, move(request));
+        return;
+    }
+    request.set("request"sv, move(own_request));
+    auto command = message;
+    command.set("request"sv, request);
+
+    if (type == "request_views"sv) {
+        handle_request_views(command);
+        return;
+    }
+    if (type == "request_browsing_history"sv) {
+        handle_request_browsing_history(command);
+        return;
+    }
+    if (type == "create_view"sv) {
+        handle_create_view(command);
+        return;
+    }
+    if (type == "close_view"sv) {
+        handle_close_view(command);
+        return;
+    }
+
+    if (!type.is_one_of("click"sv, "dialog_closed"sv, "eval"sv, "fill"sv, "load"sv, "load_html"sv, "reload"sv,
+            "request_selection"sv, "request_source"sv, "screenshot"sv, "stop"sv, "wait_for"sv, "wait_for_load"sv)) {
+        send_error({}, ByteString::formatted("not a message for a control connection: {}", type), move(request));
+        return;
+    }
+    auto view_id = message.get_u32("view"sv);
+    auto* view = view_with_id(view_id);
+    if (!view) {
+        send_error(view_id, "unknown view"sv, move(request));
+        return;
+    }
+    view->handle_message(type, command);
+}
+
+void EmacsServer::handle_request_views(JsonObject const& message)
+{
+    auto request = echoed(message, "request"sv);
+    if (request.is_null()) {
+        send_error({}, "request_views needs a request"sv);
+        return;
+    }
+    JsonArray views;
+    for (auto const& view : m_views) {
+        auto description = view->description();
+        description.set("visible"sv, view->is_visible_to_client());
+        description.set("dialog"sv, view->open_dialog_message());
+        views.must_append(move(description));
+    }
+    JsonObject answer;
+    answer.set("type"sv, "views"sv);
+    answer.set("request"sv, move(request));
+    answer.set("views"sv, move(views));
+    send(answer);
 }
 
 void EmacsServer::handle_hello(JsonObject const& message)
@@ -620,6 +737,25 @@ void EmacsServer::handle_hello(JsonObject const& message)
 
     dbgln("Emacs: client '{}' connected over {}", message.get_string("client"sv).value_or({}), m_transport->kind() == EmacsTransport::Kind::Stdio ? "stdio"sv : "a socket"sv);
 
+    auto answer = welcome();
+    answer.set("encoding"sv, m_client.accepts_zstd ? "zstd"sv : "raw"sv);
+    answer.set("shm"sv, m_client.uses_shared_memory);
+    JsonArray views;
+    for (auto const& view : m_views)
+        views.must_append(view->description());
+    answer.set("views"sv, move(views));
+    JsonArray downloads;
+    for (auto const& download : Application::the().file_downloader().downloads())
+        downloads.must_append(download_description(download));
+    answer.set("downloads"sv, move(downloads));
+    send(answer);
+
+    for (auto& view : m_views)
+        view->client_changed();
+}
+
+JsonObject EmacsServer::welcome() const
+{
     char hostname[256] {};
     (void)::gethostname(hostname, sizeof(hostname) - 1);
 #if defined(AK_OS_MACOS)
@@ -634,16 +770,10 @@ void EmacsServer::handle_hello(JsonObject const& message)
     host.set("hostname"sv, EmacsProtocol::wire_text(StringView { hostname, strlen(hostname) }));
     host.set("platform"sv, platform);
 
-    JsonArray views;
-    for (auto const& view : m_views)
-        views.must_append(view->description());
-
     JsonObject welcome;
     welcome.set("type"sv, "welcome"sv);
     welcome.set("protocol"sv, EmacsProtocol::protocol_version);
     welcome.set("server"sv, BROWSER_PRODUCT_NAME " " BROWSER_VERSION ""sv);
-    welcome.set("encoding"sv, m_client.accepts_zstd ? "zstd"sv : "raw"sv);
-    welcome.set("shm"sv, m_client.uses_shared_memory);
     welcome.set("log"sv, EmacsProtocol::wire_text(EmacsTransport::log_path()));
     welcome.set("host"sv, move(host));
     JsonArray features;
@@ -652,17 +782,12 @@ void EmacsServer::handle_hello(JsonObject const& message)
     features.must_append("elements"sv);
     features.must_append("downloads"sv);
     features.must_append("history"sv);
+    features.must_append("source"sv);
+    if (m_transport->kind() == EmacsTransport::Kind::Socket)
+        features.must_append("control"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
-    welcome.set("views"sv, move(views));
-    JsonArray downloads;
-    for (auto const& download : Application::the().file_downloader().downloads())
-        downloads.must_append(download_description(download));
-    welcome.set("downloads"sv, move(downloads));
-    send(welcome);
-
-    for (auto& view : m_views)
-        view->client_changed();
+    return welcome;
 }
 
 void EmacsServer::handle_create_view(JsonObject const& message)
@@ -694,6 +819,15 @@ void EmacsServer::handle_create_view(JsonObject const& message)
 
     auto& view = create_view(viewport.value().size, viewport.value().device_pixel_ratio);
 
+    // The client did not ask for a view that a control connection makes: it hears of it, and shows it or does not.
+    auto is_for_client = !control_connection_of(request).has_value();
+    if (!is_for_client) {
+        view.hide_from_client();
+        auto added = view.description();
+        added.set("type"sv, "view_added"sv);
+        send(added);
+    }
+
     auto created = view.description();
     created.set("type"sv, "view_created"sv);
     if (!request.is_null())
@@ -703,17 +837,20 @@ void EmacsServer::handle_create_view(JsonObject const& message)
     // The load starts before the first state goes out, so that state says the view is loading.
     if (url.has_value())
         view.load_from_browser_ui(*url);
-    view.client_changed();
+    if (is_for_client || has_ready_client())
+        view.client_changed();
 }
 
 void EmacsServer::handle_close_view(JsonObject const& message)
 {
+    auto request = echoed(message, "request"sv);
+    auto is_for_control_connection = control_connection_of(request).has_value();
     auto view_id = message.get_u32("view"sv);
     auto* view = view_with_id(view_id);
     if (!view) {
-        // NB: A view its page closed was announced closed already.
-        if (!view_id.has_value() || *view_id >= m_next_view_id)
-            send_error(view_id, "unknown view"sv);
+        // NB: A view its page closed was announced closed to the client already.
+        if (is_for_control_connection || !view_id.has_value() || *view_id >= m_next_view_id)
+            send_error(view_id, "unknown view"sv, move(request));
         return;
     }
 
@@ -725,6 +862,14 @@ void EmacsServer::handle_close_view(JsonObject const& message)
     closed.set("view"sv, *view_id);
     closed.set("reason"sv, "client"sv);
     send(closed);
+
+    if (is_for_control_connection) {
+        JsonObject done;
+        done.set("type"sv, "done"sv);
+        done.set("view"sv, *view_id);
+        done.set("request"sv, move(request));
+        send(done);
+    }
 }
 
 }

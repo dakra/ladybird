@@ -4732,6 +4732,12 @@ void WebContentPage::did_act_on_element(u64 request_id, JsonValue result)
         view().on_element_acted(*this, request_id, result);
 }
 
+void WebContentPage::did_get_document_source(u64 request_id, bool failed, String source_or_message)
+{
+    if (view().on_document_source)
+        view().on_document_source(*this, request_id, failed, source_or_message);
+}
+
 void WebContentPage::did_destroy_child_frame(Web::HTML::CrossProcessId frame_id, Optional<Web::HTML::CrossProcessId> parent_document_state_id)
 {
     auto child_frame = traversable().find(frame_id);

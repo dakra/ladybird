@@ -295,6 +295,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     evaluate_script(Web::PageId page_id, u64 request_id, String source, bool print, u64 maximum_json_bytes) =|
     act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Utf16String text) =|
+    get_document_source(Web::PageId page_id, u64 request_id, u64 maximum_bytes) =|
 
     set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) =|
     set_content_blockers(Core::AnonymousBuffer patterns) =|

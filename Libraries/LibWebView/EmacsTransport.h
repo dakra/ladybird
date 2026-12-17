@@ -31,7 +31,8 @@ namespace WebView {
 // socket. It turns a stream into records and queues what the client is slow to read.
 //
 // A connection becomes the client once it has said a hello that the server accepts. On a socket that takes the place of
-// the client before it, which is told so; connections that have yet to say hello leave the client alone.
+// the client before it, which is told so; connections that have yet to say hello leave the client alone. A connection to
+// a socket that says control_hello instead becomes a control connection, of which there can be several beside the client.
 class WEBVIEW_API EmacsTransport : public Weakable<EmacsTransport> {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -88,6 +89,10 @@ public:
     Function<void()> on_client_disconnected;
     // The client has read some of what it was sent.
     Function<void()> on_wrote;
+    // What a control connection sent, its control_hello first.
+    Function<void(u64 connection, JsonObject const&)> on_control_connection_message;
+    // This is never called from within a call into the transport.
+    Function<void(u64 connection)> on_control_connection_closed;
 
     Kind kind() const { return m_kind; }
     bool has_client() const { return m_client; }
@@ -101,6 +106,7 @@ public:
     ErrorOr<void> send_control(JsonObject const&);
     // Takes a whole record, header included.
     void send_record(ByteBuffer&&);
+    void send_record_to_control_connection(u64 connection, ByteBuffer&&);
 
     // Closes every connection, stops listening and removes the socket.
     void shutdown();
@@ -147,7 +153,9 @@ private:
     Connection* find_connection(u64 id);
     Optional<size_t> pending_index(u64 id) const;
     Optional<size_t> retiring_index(u64 id) const;
+    Optional<size_t> control_connection_index(u64 id) const;
 
+    void send_record_to(u64 id, ByteBuffer&&);
     void connection_readable(u64 id);
     void connection_writable(u64 id);
     void connection_lost(u64 id);
@@ -159,6 +167,7 @@ private:
     void finish_writing(Connection&);
     void discard(NonnullOwnPtr<Connection>);
     void notify_client_disconnected();
+    void notify_control_connection_closed(u64 id);
 
     WriteResult enqueue(Connection&, ByteBuffer&&);
     WriteResult write_queued(Connection&);
@@ -173,6 +182,7 @@ private:
 
     u64 m_next_connection_id { 1 };
     OwnPtr<Connection> m_client;
+    Vector<NonnullOwnPtr<Connection>> m_control_connections;
     // Connections that have yet to say hello.
     Vector<NonnullOwnPtr<Connection>> m_pending;
     // Connections that are only read their last message.

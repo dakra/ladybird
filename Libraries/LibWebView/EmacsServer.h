@@ -50,6 +50,9 @@ public:
     bool send(JsonObject const&);
     void send_record(ByteBuffer&&);
     void send_error(Optional<u32> view, StringView text, JsonValue request = {});
+    // The control connection that a message with this request came from, which its answer goes to, or nothing for one
+    // of the client.
+    static Optional<u64> control_connection_of(JsonValue const& request);
 
     // The directory a download of the view's page is saved in, without asking the client: the one its hello named,
     // else the user's downloads directory. When that is no directory the client is told so, and there is none.
@@ -99,6 +102,10 @@ private:
 
     void handle_control(JsonObject const&);
     void handle_hello(JsonObject const&);
+    // What the answers to hello and control_hello have in common.
+    JsonObject welcome() const;
+    void handle_control_connection_message(u64 connection, JsonObject const&);
+    void handle_request_views(JsonObject const&);
     void handle_create_view(JsonObject const&);
     void handle_close_view(JsonObject const&);
 

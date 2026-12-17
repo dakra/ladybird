@@ -359,6 +359,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         m_hint_activations.clear();
         m_hint_clicks.clear();
         fail_pending_requests("the page crashed"sv);
+        fail_pending_screenshot("the page crashed"sv);
         fail_element_requests("the page crashed"sv);
 
         auto crashed = message("crashed"sv);
@@ -377,10 +378,10 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
-        // A page that goes on to show the next document still takes the screenshot.
-        auto screenshot = m_pending_screenshot.has_value() && m_pending_screenshot->page == &page() ? move(m_pending_screenshot) : Optional<PendingScreenshot> {};
         fail_pending_requests("the page went to another document"sv);
-        m_pending_screenshot = move(screenshot);
+        // A page that goes on to show the next document still takes the screenshot.
+        if (m_pending_screenshot.has_value() && m_pending_screenshot->page != &page())
+            fail_pending_screenshot("the page went to another document"sv);
 
         // What waits for an element goes on in this document. A page of another process may not answer what it was
         // asked, so this one is asked.
@@ -411,6 +412,9 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
     on_element_acted = [this](WebContentPage& page, u64 question, JsonValue const& result) {
         did_act_on_element(page, question, result);
+    };
+    on_document_source = [this](WebContentPage& page, u64 request_id, bool failed, String const& source_or_message) {
+        did_get_document_source(page, request_id, failed, source_or_message);
     };
 
     on_new_web_view = [this](auto, auto, CanonicalTraversable& traversable) {
@@ -650,7 +654,9 @@ JsonObject EmacsWebView::message(StringView type) const
 
 void EmacsWebView::send(JsonObject const& object)
 {
-    if (m_client_knows_view)
+    // An answer to a control connection goes there whether or not the client knows the view.
+    auto request = object.get("request"sv);
+    if (m_client_knows_view || (request.has_value() && EmacsServer::control_connection_of(*request).has_value()))
         m_server.send(object);
 }
 
@@ -703,15 +709,47 @@ void EmacsWebView::send_error(StringView text, JsonValue request)
     m_server.send_error(m_id, text, move(request));
 }
 
+void EmacsWebView::confirm_command(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    if (!EmacsServer::control_connection_of(request).has_value())
+        return;
+    auto done = message("done"sv);
+    done.set("request"sv, move(request));
+    send(done);
+}
+
 void EmacsWebView::fail_pending_requests(StringView text)
 {
     auto requests = move(m_pending_requests);
     for (auto& [id, pending] : requests)
         send_error(text, move(pending.request));
-    if (m_pending_screenshot.has_value()) {
-        auto screenshot = m_pending_screenshot.release_value();
-        send_error(wire_formatted("cannot take a screenshot: {}", text), move(screenshot.request));
+}
+
+void EmacsWebView::drop_requests_from(Optional<u64> control_connection)
+{
+    auto is_dropped = [&](JsonValue const& request) {
+        return EmacsServer::control_connection_of(request) == control_connection;
+    };
+    m_pending_requests.remove_all_matching([&](auto, auto const& pending) { return is_dropped(pending.request); });
+    m_element_requests.remove_all_matching([&](auto, auto& element) {
+        if (!is_dropped(element.request))
+            return false;
+        element.timeout->stop();
+        element.retry->stop();
+        return true;
+    });
+    if (m_pending_screenshot.has_value() && is_dropped(m_pending_screenshot->request))
+        (void)take_pending_screenshot();
+}
+
+JsonValue EmacsWebView::open_dialog_message() const
+{
+    for (auto const& request : m_open_requests) {
+        if (request.kind == RequestKind::Dialog)
+            return request.message;
     }
+    return {};
 }
 
 JsonObject EmacsWebView::description() const
@@ -784,15 +822,7 @@ void EmacsWebView::client_went_away()
 {
     // The labels were for the client that asked for them, as are the answers it waits for.
     end_hint_session(HintSessionEnd::Silently);
-    m_pending_requests.clear();
-    for (auto& [id, element] : m_element_requests) {
-        element.timeout->stop();
-        element.retry->stop();
-    }
-    m_element_requests.clear();
-    m_pending_screenshot.clear();
-    if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
-        Application::the().cancel_screenshot(*request_id);
+    drop_requests_from({});
     m_client_knows_view = false;
     m_held_messages.clear();
     m_end_of_sent_latest_messages = 0;
@@ -806,21 +836,20 @@ void EmacsWebView::client_went_away()
 }
 
 // A view is visible while a client knows it and has not hidden it. Without a client, nobody sees a page, so none
-// renders; the visibility the last client chose comes back for the next one.
+// renders; the visibility the last client chose comes back for the next one. A screenshot needs the page to render too.
 void EmacsWebView::update_visibility()
 {
-    auto visible = m_client_knows_view && m_visible_to_client;
+    if (is_visible_to_client())
+        schedule_frame_flush();
+    else
+        stop_sending_frame();
+
+    auto visible = is_visible_to_client() || m_pending_screenshot.has_value();
     if (visible == m_shown)
         return;
     m_shown = visible;
     set_system_visibility_state(visible ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
-    if (visible) {
-        m_frame_needs_full = true;
-        schedule_frame_flush();
-    } else {
-        stop_sending_frame();
-        release_hidden_frame_buffers();
-    }
+    release_hidden_frame_buffers();
 }
 
 void EmacsWebView::stop_sending_frame()
@@ -901,7 +930,7 @@ void EmacsWebView::flush_frame()
     // The client has one frame record at a time. What changes meanwhile is sent once it has acknowledged that. A view the
     // client has hidden sends nothing.
     auto has_frame_to_send = m_frame_needs_full || m_remaining_bands.has_value() || m_pending_damage.has_value();
-    if (!m_client_knows_view || !m_visible_to_client || m_frame_in_flight || !has_frame_to_send) {
+    if (!is_visible_to_client() || m_frame_in_flight || !has_frame_to_send) {
         m_server.stop_waiting_for_frame_turn(*this);
         return;
     }
@@ -1122,14 +1151,19 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
     } else if (type == "load"sv) {
         handle_load(object);
     } else if (type == "load_html"sv) {
-        if (auto html = object.get_string("html"sv); html.has_value())
-            load_html(*html);
-        else
-            send_error("load_html needs html"sv);
+        auto html = object.get_string("html"sv);
+        if (!html.has_value()) {
+            send_error("load_html needs html"sv, echoed(object, "request"sv));
+            return;
+        }
+        load_html(*html);
+        confirm_command(object);
     } else if (type == "reload"sv) {
         reload(object.get_bool("bypass_cache"sv).value_or(false) ? BypassCache::Yes : BypassCache::No);
+        confirm_command(object);
     } else if (type == "stop"sv) {
         stop_loading();
+        confirm_command(object);
     } else if (type == "history"sv) {
         auto delta = integer(object, "delta"sv);
         if (delta < -maximum_history_delta || delta > maximum_history_delta)
@@ -1165,7 +1199,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         handle_eval(object);
     } else if (type == "complete"sv) {
         handle_complete(object);
-    } else if (type == "click"sv || type == "fill"sv || type == "wait_for"sv) {
+    } else if (type == "click"sv || type == "fill"sv || type == "wait_for"sv || type == "wait_for_load"sv) {
         handle_element_request(type, object);
     } else if (type == "set_console"sv) {
         m_console_enabled = object.get_bool("enabled"sv).value_or(false);
@@ -1177,7 +1211,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
     } else if (type == "hints_end"sv) {
         handle_hints_end(object);
     } else if (type == "request_source"sv) {
-        send_error("request_source is not supported"sv, echoed(object, "request"sv));
+        handle_request_source(object);
     } else if (type == "dialog_closed"sv) {
         handle_dialog_closed(object);
     } else if (type == "select_closed"sv) {
@@ -1320,16 +1354,17 @@ void EmacsWebView::handle_load(JsonObject const& object)
 {
     auto text = object.get_string("url"sv);
     if (!text.has_value()) {
-        send_error("load needs url"sv);
+        send_error("load needs url"sv, echoed(object, "request"sv));
         return;
     }
 
     auto url = sanitize_url(*text, Application::settings().search_engine_settings().engine);
     if (!url.has_value()) {
-        send_error(wire_formatted("not a URL: {}", *text));
+        send_error(wire_formatted("not a URL: {}", *text), echoed(object, "request"sv));
         return;
     }
     load_from_browser_ui(*url);
+    confirm_command(object);
 }
 
 void EmacsWebView::handle_find(JsonObject const& object)
@@ -1377,10 +1412,11 @@ void EmacsWebView::handle_paste(JsonObject const& object)
 
 void EmacsWebView::handle_request_selection(JsonObject const& object)
 {
-    auto id = m_server.next_request_id();
-    m_pending_requests.set(id, PendingRequest { echoed(object, "request"sv), page(), nullptr });
+    auto id = add_pending_request(PendingRequestKind::Selection, echoed(object, "request"sv), AK::Duration::from_milliseconds(EmacsProtocol::default_eval_timeout_in_milliseconds), "the page gave no selection"sv);
+    if (!id.has_value())
+        return;
     selected_text()
-        ->when_resolved([weak_this = make_weak_ptr<EmacsWebView>(), id](ByteString const& text) {
+        ->when_resolved([weak_this = make_weak_ptr<EmacsWebView>(), id = *id](ByteString const& text) {
             auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {};
             if (!pending.has_value())
                 return;
@@ -1389,10 +1425,34 @@ void EmacsWebView::handle_request_selection(JsonObject const& object)
             selection.set("text"sv, wire_text(text));
             weak_this->send(selection);
         })
-        .when_rejected([weak_this = make_weak_ptr<EmacsWebView>(), id](Error const& error) {
+        .when_rejected([weak_this = make_weak_ptr<EmacsWebView>(), id = *id](Error const& error) {
             if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
                 weak_this->send_error(wire_formatted("there is no selection: {}", error), pending->request);
         });
+}
+
+Optional<u64> EmacsWebView::add_pending_request(PendingRequestKind kind, JsonValue request, AK::Duration timeout, StringView timeout_text)
+{
+    if (!page().is_open()) {
+        send_error("the page crashed"sv, move(request));
+        return {};
+    }
+    auto id = m_server.next_request_id();
+    auto timer = Core::Timer::create_single_shot(timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id, timeout_text, milliseconds = timeout.to_milliseconds()] {
+        if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
+            weak_this->send_error(wire_formatted("{} within {} ms", timeout_text, milliseconds), pending->request);
+    });
+    timer->start();
+    m_pending_requests.set(id, PendingRequest { kind, move(request), page(), move(timer) });
+    return id;
+}
+
+Optional<EmacsWebView::PendingRequest> EmacsWebView::take_pending_request(PendingRequestKind kind, WebContentPage const& page, u64 request_id)
+{
+    auto found = m_pending_requests.find(request_id);
+    if (found == m_pending_requests.end() || found->value.page.ptr() != &page || found->value.kind != kind)
+        return {};
+    return m_pending_requests.take(request_id);
 }
 
 void EmacsWebView::handle_eval(JsonObject const& object)
@@ -1403,29 +1463,17 @@ void EmacsWebView::handle_eval(JsonObject const& object)
         send_error(request.is_null() ? "eval needs a request"sv : eval.error().string_literal(), request);
         return;
     }
-    if (!page().is_open()) {
-        send_error("the page crashed"sv, request);
-        return;
-    }
-
-    auto id = m_server.next_request_id();
-    auto timeout = Core::Timer::create_single_shot(eval.value().timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id, milliseconds = eval.value().timeout.to_milliseconds()] {
-        if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
-            weak_this->send_error(wire_formatted("the script gave no value within {} ms", milliseconds), pending->request);
-    });
-    m_pending_requests.set(id, PendingRequest { move(request), page(), timeout });
-    timeout->start();
-    page().async_evaluate_script(id, eval.value().source, eval.value().print, EmacsProtocol::maximum_eval_value_bytes);
+    auto id = add_pending_request(PendingRequestKind::Eval, move(request), eval.value().timeout, "the script gave no value"sv);
+    if (id.has_value())
+        page().async_evaluate_script(*id, eval.value().source, eval.value().print, EmacsProtocol::maximum_eval_value_bytes);
 }
 
 void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, bool threw, String const& json_or_message)
 {
-    // NB: The answer may come after the timeout, and only the page that was asked may give it.
-    auto found = m_pending_requests.find(request_id);
-    if (found == m_pending_requests.end() || found->value.page.ptr() != &page || !found->value.timeout || found->value.is_completion)
+    auto pending = take_pending_request(PendingRequestKind::Eval, page, request_id);
+    if (!pending.has_value())
         return;
-    auto request = move(found->value.request);
-    m_pending_requests.remove(found);
+    auto request = move(pending->request);
 
     if (threw) {
         send_error(json_or_message, move(request));
@@ -1459,19 +1507,10 @@ void EmacsWebView::handle_complete(JsonObject const& object)
         send_error(timeout.error().string_literal(), request);
         return;
     }
-    if (!page().is_open()) {
-        send_error("the page crashed"sv, request);
+    auto id = add_pending_request(PendingRequestKind::Completion, move(request), timeout.value(), "the page gave no completions"sv);
+    if (!id.has_value())
         return;
-    }
-
-    auto id = m_server.next_request_id();
-    auto timer = Core::Timer::create_single_shot(timeout.value(), [weak_this = make_weak_ptr<EmacsWebView>(), id, milliseconds = timeout.value().to_milliseconds()] {
-        if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
-            weak_this->send_error(wire_formatted("the page gave no completions within {} ms", milliseconds), pending->request);
-    });
-    m_pending_requests.set(id, PendingRequest { move(request), page(), timer, true });
-    timer->start();
-    complete_js_console_input(*source, [weak_this = make_weak_ptr<EmacsWebView>(), id](ErrorOr<DevTools::DevToolsDelegate::ConsoleInputCompletion> completion) {
+    complete_js_console_input(*source, [weak_this = make_weak_ptr<EmacsWebView>(), id = *id](ErrorOr<DevTools::DevToolsDelegate::ConsoleInputCompletion> completion) {
         auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {};
         if (!pending.has_value())
             return;
@@ -1491,6 +1530,39 @@ void EmacsWebView::handle_complete(JsonObject const& object)
     });
 }
 
+void EmacsWebView::handle_request_source(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    auto timeout = EmacsProtocol::timeout_from(object);
+    if (request.is_null() || timeout.is_error()) {
+        send_error(request.is_null() ? "request_source needs a request"sv : timeout.error().string_literal(), request);
+        return;
+    }
+    auto id = add_pending_request(PendingRequestKind::Source, move(request), timeout.value(), "the page gave no source"sv);
+    if (id.has_value())
+        page().async_get_document_source(*id, EmacsProtocol::maximum_source_bytes);
+}
+
+void EmacsWebView::did_get_document_source(WebContentPage& page, u64 request_id, bool failed, String const& source_or_message)
+{
+    auto pending = take_pending_request(PendingRequestKind::Source, page, request_id);
+    if (!pending.has_value())
+        return;
+    if (failed) {
+        send_error(source_or_message, move(pending->request));
+        return;
+    }
+    auto source = message("source"sv);
+    source.set("request"sv, pending->request);
+    source.set("text"sv, source_or_message);
+    // NB: Control characters take six bytes each in JSON.
+    if (EmacsProtocol::encode_control_record(source).is_error()) {
+        send_error("the source is too long"sv, move(pending->request));
+        return;
+    }
+    send(source);
+}
+
 void EmacsWebView::handle_screenshot(JsonObject const& object)
 {
     auto kind = object.get_string("kind"sv).value_or("visible"_string);
@@ -1504,43 +1576,56 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
         .page = page(),
     };
 
-    if (kind == "visible"sv) {
-        RefPtr<Gfx::Bitmap> bitmap;
-        Gfx::IntSize frame_size;
-        if (auto frame = backing_stores().displayed_frame(); frame.has_value() && frame->shared_image_buffer) {
-            bitmap = frame->shared_image_buffer->bitmap_if_present();
-            frame_size = frame->size;
-        }
-        if (!bitmap) {
-            send_error("there is no frame to take a screenshot of"sv, screenshot.request);
-            return;
-        }
-
-        // NB: A backing store can be larger than the frame presented in it, and holds older frames outside of it.
-        auto frame_rect = Gfx::IntRect { {}, frame_size }.intersected(bitmap->rect());
-        if (frame_rect != bitmap->rect()) {
-            auto cropped = bitmap->cropped(frame_rect);
-            if (cropped.is_error()) {
-                send_error(wire_formatted("cannot take a screenshot: {}", cropped.error()), screenshot.request);
-                return;
-            }
-            bitmap = cropped.release_value();
-        }
-        save_screenshot(screenshot, *bitmap);
-        return;
-    }
-
-    if (kind != "full"sv) {
+    if (kind != "visible"sv && kind != "full"sv) {
         send_error("screenshot needs kind visible, full or element"sv, screenshot.request);
         return;
     }
+
+    if (kind == "visible"sv) {
+        // NB: The frame that a hidden view had last can be older than its page.
+        auto frame = is_visible_to_client() ? backing_stores().displayed_frame() : OptionalNone {};
+        auto bitmap = frame.has_value() && frame->shared_image_buffer ? frame->shared_image_buffer->bitmap_if_present() : nullptr;
+        if (bitmap) {
+            screenshot.visible_size = frame->size;
+            save_screenshot(screenshot, *bitmap);
+            return;
+        }
+        screenshot.visible_size = m_viewport_size.to_type<int>();
+    }
+
     if (m_pending_screenshot.has_value()) {
         send_error("a screenshot is already being taken"sv, screenshot.request);
         return;
     }
+    if (!page().is_open()) {
+        send_error("the page crashed"sv, screenshot.request);
+        return;
+    }
 
+    set_pending_screenshot(move(screenshot));
+    page().async_take_document_screenshot(request_screenshot_of_page(), kind == "visible"sv);
+}
+
+void EmacsWebView::set_pending_screenshot(PendingScreenshot screenshot)
+{
     m_pending_screenshot = move(screenshot);
-    page().async_take_document_screenshot(request_screenshot_of_page(), false);
+    update_visibility();
+}
+
+Optional<EmacsWebView::PendingScreenshot> EmacsWebView::take_pending_screenshot()
+{
+    // NB: A picture that still comes is not the one of the next screenshot.
+    if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
+        Application::the().cancel_screenshot(*request_id);
+    auto screenshot = move(m_pending_screenshot);
+    update_visibility();
+    return screenshot;
+}
+
+void EmacsWebView::fail_pending_screenshot(StringView text)
+{
+    if (auto screenshot = take_pending_screenshot(); screenshot.has_value())
+        send_error(wire_formatted("cannot take a screenshot: {}", text), move(screenshot->request));
 }
 
 void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
@@ -1548,10 +1633,10 @@ void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::Sharea
     // NB: A crash or another page in the view ends the request before its answer.
     if (!m_pending_screenshot.has_value())
         return;
-    auto pending = m_pending_screenshot.release_value();
+    auto pending = take_pending_screenshot().release_value();
 
     if (!screenshot.is_valid()) {
-        send_error(pending.of_element ? "cannot take a screenshot of the element"sv : "cannot take a screenshot of the whole page"sv, pending.request);
+        send_error(pending.of_element ? "cannot take a screenshot of the element"sv : "cannot take a screenshot of the page"sv, pending.request);
         return;
     }
     save_screenshot(pending, *screenshot.bitmap());
@@ -1560,7 +1645,10 @@ void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::Sharea
 void EmacsWebView::save_screenshot(PendingScreenshot const& screenshot, Gfx::Bitmap const& bitmap)
 {
     auto save = [&]() -> ErrorOr<ByteString> {
-        auto png = TRY(Gfx::PNGWriter::encode(bitmap));
+        // NB: A backing store can be larger than the frame presented in it, and holds older frames outside of it. A page
+        //     that is asked for its visible part paints on from there, in a bitmap of the size of the whole page.
+        auto rect = Gfx::IntRect { {}, screenshot.visible_size.value_or(bitmap.size()) }.intersected(bitmap.rect());
+        auto png = TRY(Gfx::PNGWriter::encode(rect == bitmap.rect() ? bitmap : *TRY(bitmap.cropped(rect))));
         ByteString default_name;
         if (!screenshot.path.has_value())
             default_name = ByteString::formatted("ladybird-emacs-{}-screenshot-{}", getpid(), m_server.next_screenshot_number());
@@ -2028,6 +2116,15 @@ void EmacsWebView::ask_about_element(u64 id)
     if (found == m_element_requests.end() || !page().is_open())
         return;
     auto& element = found->value;
+    if (element.type == "wait_for_load"sv) {
+        if (is_loading()) {
+            element.obstacle = "loading"_string;
+            element.retry->start();
+        } else {
+            finish_element_request(id, {});
+        }
+        return;
+    }
     element.question = m_server.next_request_id();
     element.asked = page();
     page().async_act_on_element(element.question, element.type, Utf16String::from_utf8(element.selector), Utf16String::from_utf8(element.text));
@@ -2035,6 +2132,8 @@ void EmacsWebView::ask_about_element(u64 id)
 
 static String element_error(StringView selector, StringView text, StringView obstacle)
 {
+    if (obstacle == "loading"sv)
+        return "the page still loads"_string;
     if (obstacle == "missing"sv)
         return wire_formatted("nothing matches {}", selector);
     if (obstacle == "hidden"sv)
@@ -2103,7 +2202,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         auto screenshot = m_element_requests.take(*id).release_value();
         screenshot.timeout->stop();
         screenshot.retry->stop();
-        m_pending_screenshot = PendingScreenshot { move(screenshot.request), move(screenshot.path), page, true };
+        set_pending_screenshot({ move(screenshot.request), move(screenshot.path), page, true });
         page.async_take_dom_node_screenshot(request_screenshot_of_page(), Web::UniqueNodeID { static_cast<i64>(*node) });
         return;
     }
@@ -2278,8 +2377,20 @@ void EmacsWebView::withdraw_page_requests()
 void EmacsWebView::handle_dialog_closed(JsonObject const& object)
 {
     auto request = take_request(RequestKind::Dialog, object);
-    if (!request.has_value())
+    auto answer_to = echoed(object, "request"sv);
+    auto is_from_control_connection = EmacsServer::control_connection_of(answer_to).has_value();
+    if (!request.has_value()) {
+        // NB: The client can answer a dialog that is gone meanwhile.
+        if (is_from_control_connection)
+            send_error("the page has no dialog with this id"sv, move(answer_to));
         return;
+    }
+    if (is_from_control_connection) {
+        auto cancelled = message("request_cancelled"sv);
+        cancelled.set("id"sv, request->id);
+        send(cancelled);
+        confirm_command(object);
+    }
 
     auto accepted = object.get_bool("accepted"sv).value_or(false);
 

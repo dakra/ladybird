@@ -797,6 +797,9 @@ TEST_CASE(element_requests_have_a_selector_and_a_timeout)
     EXPECT_EQ(fill.timeout.to_milliseconds(), 250);
     EXPECT_EQ(MUST(element_request_of("wait_for"sv, R"({"selector":"","timeout":0})"sv)).timeout.to_milliseconds(), 1);
 
+    EXPECT_EQ(MUST(element_request_of("wait_for_load"sv, R"({"timeout":250})"sv)).timeout.to_milliseconds(), 250);
+
+    EXPECT(element_request_of("wait_for_load"sv, R"({"timeout":"soon"})"sv).is_error());
     EXPECT(element_request_of("click"sv, "{}"sv).is_error());
     EXPECT(element_request_of("wait_for"sv, R"({"selector":["a"]})"sv).is_error());
     EXPECT(element_request_of("fill"sv, R"({"selector":"#q"})"sv).is_error());

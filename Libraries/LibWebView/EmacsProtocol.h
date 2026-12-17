@@ -69,6 +69,8 @@ WEBVIEW_API String wire_text(StringView, size_t maximum_bytes = maximum_text_byt
 
 // A longer value of an eval is refused, as a value is never cut.
 constexpr size_t maximum_eval_value_bytes = 16 * MiB;
+// The source of a document is not cut either.
+constexpr size_t maximum_source_bytes = 16 * MiB;
 constexpr i64 default_eval_timeout_in_milliseconds = 30'000;
 constexpr i64 maximum_eval_timeout_in_milliseconds = 3'600'000;
 
@@ -88,7 +90,7 @@ WEBVIEW_API ErrorOr<Eval> eval_from(JsonObject const&);
 // that is not part of a pair.
 WEBVIEW_API ErrorOr<JsonValue> eval_value_from_json(StringView);
 
-// What a click, fill or wait_for message, or a screenshot of an element, asks for.
+// What a click, fill or wait_for message, or a screenshot of an element, asks for. A wait_for_load has no selector.
 struct ElementRequest {
     String selector;
     String text;

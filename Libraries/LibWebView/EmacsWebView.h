@@ -43,6 +43,13 @@ public:
     // waiting for an answer, and a whole frame.
     void client_changed();
     void client_went_away();
+    // Nobody waits for the answers to what the connection asked any more.
+    void control_connection_closed(u64 connection) { drop_requests_from(connection); }
+    // The view of a control connection is hidden until the client shows it.
+    void hide_from_client() { m_visible_to_client = false; }
+    bool is_visible_to_client() const { return m_client_knows_view && m_visible_to_client; }
+    // The dialog that the page waits in, as the client was asked about it, or null.
+    JsonValue open_dialog_message() const;
     // The client cannot map the segment of this view, or of another one: frames take the stream from now on.
     void client_cannot_use_shared_memory();
     void client_stopped_using_shared_memory();
@@ -60,6 +67,7 @@ public:
     void will_close()
     {
         fail_pending_requests("the view is closed"sv);
+        fail_pending_screenshot("the view is closed"sv);
         fail_element_requests("the view is closed"sv);
     }
 
@@ -101,12 +109,19 @@ private:
         Function<void(bool)> on_complete;
     };
 
+    enum class PendingRequestKind : u8 {
+        Selection,
+        Eval,
+        Completion,
+        Source,
+    };
+
     // A message of the client with a request, which the page it was passed on to has yet to answer.
     struct PendingRequest {
+        PendingRequestKind kind { PendingRequestKind::Selection };
         JsonValue request;
         NonnullRefPtr<WebContentPage> page;
         RefPtr<Core::Timer> timeout;
-        bool is_completion { false };
     };
 
     struct PendingScreenshot {
@@ -114,6 +129,8 @@ private:
         Optional<ByteString> path;
         RefPtr<WebContentPage> page;
         bool of_element { false };
+        // The size of what the window shows, when that is all the screenshot is to have of a bitmap.
+        Optional<Gfx::IntSize> visible_size {};
     };
 
     // A click, fill, wait_for or screenshot of an element. The page is asked again while something is in the way,
@@ -206,6 +223,8 @@ private:
     void send_held_messages();
     // An error that answers a message of the client has the message's request.
     void send_error(StringView text, JsonValue request = {});
+    // Tells the control connection that sent the message that it is done. The client sees what its commands do.
+    void confirm_command(JsonObject const&);
     // The page closed its view, or never showed anything in it.
     void close_for_page();
 
@@ -232,10 +251,19 @@ private:
     void handle_edit(JsonObject const&);
     void handle_paste(JsonObject const&);
     void handle_request_selection(JsonObject const&);
+    // Keeps the request of a message until the page answers or the message's time is over, which it is then told with
+    // the text before the time. Returns the id to ask the page with, or nothing for a message that cannot be passed on.
+    Optional<u64> add_pending_request(PendingRequestKind, JsonValue request, AK::Duration timeout, StringView timeout_text);
+    // NB: An answer may come after the timeout, and only the page that was asked may give it.
+    Optional<PendingRequest> take_pending_request(PendingRequestKind, WebContentPage const&, u64 request_id);
     void handle_eval(JsonObject const&);
     void did_evaluate_script(WebContentPage&, u64 request_id, bool threw, String const& json_or_message);
     void handle_complete(JsonObject const&);
+    void handle_request_source(JsonObject const&);
+    void did_get_document_source(WebContentPage&, u64 request_id, bool failed, String const& source_or_message);
     void fail_pending_requests(StringView text);
+    // Forgets what a control connection asked for, or without one the client.
+    void drop_requests_from(Optional<u64> control_connection);
     void handle_element_request(StringView type, JsonObject const&);
     void ask_about_element(u64 id);
     void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
@@ -245,6 +273,10 @@ private:
     // Clicks the primary button at the point in the viewport, once the guards of the click know its events.
     void click_guarded(Gfx::IntPoint, Function<void(Vector<u64> event_ids)> const& guard);
     void handle_screenshot(JsonObject const&);
+    // The view renders while a screenshot is pending, also when it is hidden.
+    void set_pending_screenshot(PendingScreenshot);
+    Optional<PendingScreenshot> take_pending_screenshot();
+    void fail_pending_screenshot(StringView text);
     void save_screenshot(PendingScreenshot const&, Gfx::Bitmap const&);
 
     void handle_hints(JsonObject const&);
@@ -289,7 +321,7 @@ private:
     bool m_opened_by_page { false };
     // Whether the client wants the view shown, as it last said with set_visibility.
     bool m_visible_to_client { true };
-    // Whether the view renders, which it does while it is visible to a client.
+    // Whether the view renders, which it does while it is visible to a client or a screenshot of it is being taken.
     bool m_shown { false };
 
     bool m_state_scheduled { false };
@@ -322,7 +354,7 @@ private:
     bool m_console_enabled { false };
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
-    // The screenshot of the whole page that the page has been asked for.
+    // The screenshot that the page has been asked for.
     Optional<PendingScreenshot> m_pending_screenshot;
     // The page's request for the select dropdown that the client was asked about.
     Optional<u64> m_select_dropdown_request_id;

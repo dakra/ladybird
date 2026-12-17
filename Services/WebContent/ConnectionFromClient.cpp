@@ -2229,6 +2229,22 @@ void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, S
     async_did_act_on_element(page_id, request_id, move(result));
 }
 
+void ConnectionFromClient::get_document_source(Web::PageId page_id, u64 request_id, u64 maximum_bytes)
+{
+    auto page = this->page(page_id);
+    auto document = page.has_value() && page->page().has_local_traversable() ? page->page().local_traversable()->active_document() : nullptr;
+    if (!document) {
+        async_did_get_document_source(page_id, request_id, true, "there is no document"_string);
+        return;
+    }
+    auto source = document->source().to_utf8();
+    if (source.byte_count() > maximum_bytes) {
+        async_did_get_document_source(page_id, request_id, true, "the source is too long"_string);
+        return;
+    }
+    async_did_get_document_source(page_id, request_id, false, move(source));
+}
+
 static Web::Painting::FlexboxInspectorOverlayOptions flexbox_inspector_overlay_options_from_json(JsonValue const& options)
 {
     Web::Painting::FlexboxInspectorOverlayOptions result;

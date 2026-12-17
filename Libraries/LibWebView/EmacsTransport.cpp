@@ -51,6 +51,7 @@ static ino_t s_socket_inode = 0;
 static constexpr size_t maximum_queued_bytes = 256 * MiB;
 // The oldest connection that has yet to say hello goes when there are more than this many.
 static constexpr size_t maximum_pending_connections = 8;
+static constexpr size_t maximum_control_connections = 16;
 static constexpr int listen_backlog = 32;
 // How long a connection that is being closed gets to read its last message.
 static constexpr auto drain_timeout = AK::Duration::from_seconds(3);
@@ -741,6 +742,8 @@ EmacsTransport::Connection* EmacsTransport::find_connection(u64 id)
 {
     if (m_client && m_client->id == id)
         return m_client.ptr();
+    if (auto index = control_connection_index(id); index.has_value())
+        return m_control_connections[*index].ptr();
     if (auto index = pending_index(id); index.has_value())
         return m_pending[*index].ptr();
     if (auto index = retiring_index(id); index.has_value())
@@ -756,6 +759,11 @@ Optional<size_t> EmacsTransport::pending_index(u64 id) const
 Optional<size_t> EmacsTransport::retiring_index(u64 id) const
 {
     return m_retiring.find_first_index_if([&](auto const& connection) { return connection->id == id; });
+}
+
+Optional<size_t> EmacsTransport::control_connection_index(u64 id) const
+{
+    return m_control_connections.find_first_index_if([&](auto const& connection) { return connection->id == id; });
 }
 
 // The connection is closed at once. What is left of it goes later, as this may run in one of its own callbacks.
@@ -776,11 +784,25 @@ void EmacsTransport::notify_client_disconnected()
     });
 }
 
+void EmacsTransport::notify_control_connection_closed(u64 id)
+{
+    Core::deferred_invoke([weak_this = make_weak_ptr(), id] {
+        if (weak_this && weak_this->on_control_connection_closed)
+            weak_this->on_control_connection_closed(id);
+    });
+}
+
 void EmacsTransport::connection_lost(u64 id)
 {
     if (m_client && m_client->id == id) {
         discard(m_client.release_nonnull());
         notify_client_disconnected();
+        return;
+    }
+
+    if (auto index = control_connection_index(id); index.has_value()) {
+        discard(m_control_connections.take(*index));
+        notify_control_connection_closed(id);
         return;
     }
 
@@ -850,6 +872,12 @@ void EmacsTransport::reject_connection(u64 id, StringView reason)
         return;
     }
 
+    if (auto index = control_connection_index(id); index.has_value()) {
+        retire(m_control_connections.take(*index), reject);
+        notify_control_connection_closed(id);
+        return;
+    }
+
     auto index = pending_index(id);
     if (!index.has_value())
         return;
@@ -860,7 +888,10 @@ void EmacsTransport::reject_connection(u64 id, StringView reason)
 
 void EmacsTransport::handle_first_message(u64 id, JsonObject const& message)
 {
-    if (message.get_string("type"sv) != "hello"sv) {
+    auto type = message.get_string("type"sv);
+    // NB: Nothing connects to the standard streams but the client.
+    auto is_control_connection = type == "control_hello"sv && m_kind == Kind::Socket;
+    if (type != "hello"sv && !is_control_connection) {
         reject_connection(id, "the first message must be hello"sv);
         return;
     }
@@ -869,6 +900,17 @@ void EmacsTransport::handle_first_message(u64 id, JsonObject const& message)
             reject_connection(id, *reason);
             return;
         }
+    }
+
+    if (is_control_connection) {
+        if (m_control_connections.size() >= maximum_control_connections) {
+            reject_connection(id, "too many control connections"sv);
+            return;
+        }
+        m_control_connections.append(m_pending.take(*pending_index(id)));
+        if (on_control_connection_message)
+            on_control_connection_message(id, message);
+        return;
     }
 
     auto connection = m_pending.take(*pending_index(id));
@@ -909,10 +951,11 @@ void EmacsTransport::connection_readable(u64 id)
     connection->reader.feed({ buffer, read.value() });
 
     for (;;) {
-        // Handling a message can end the connection, or make it the client.
+        // Handling a message can end the connection, or make it the client or a control connection.
         auto is_client = m_client && m_client->id == id;
         auto is_pending = pending_index(id).has_value();
-        if (!is_client && !is_pending)
+        auto is_control_connection = control_connection_index(id).has_value();
+        if (!is_client && !is_pending && !is_control_connection)
             return;
         connection = find_connection(id);
 
@@ -930,8 +973,10 @@ void EmacsTransport::connection_readable(u64 id)
 
         if (is_pending)
             handle_first_message(id, message.value().as_object());
-        else if (on_control)
+        else if (is_client && on_control)
             on_control(message.value().as_object());
+        else if (is_control_connection && on_control_connection_message)
+            on_control_connection_message(id, message.value().as_object());
     }
 
     if (connection->reader.has_error())
@@ -969,17 +1014,26 @@ ErrorOr<void> EmacsTransport::send_control(JsonObject const& message)
 
 void EmacsTransport::send_record(ByteBuffer&& record)
 {
-    if (!m_client)
-        return;
+    if (m_client)
+        send_record_to(m_client->id, move(record));
+}
 
-    auto id = m_client->id;
-    if (enqueue(*m_client, move(record)) == WriteResult::Failed) {
+void EmacsTransport::send_record_to_control_connection(u64 id, ByteBuffer&& record)
+{
+    if (control_connection_index(id).has_value())
+        send_record_to(id, move(record));
+}
+
+void EmacsTransport::send_record_to(u64 id, ByteBuffer&& record)
+{
+    if (enqueue(*find_connection(id), move(record)) == WriteResult::Failed) {
         connection_lost(id);
         return;
     }
     // NB: What the client was sent meanwhile, from on_wrote, can have cost the connection already.
-    if (m_client && m_client->id == id && m_client->outbox_size > maximum_queued_bytes) {
-        dbgln("Emacs: the client does not read its stream, disconnecting it");
+    auto const* connection = find_connection(id);
+    if (connection && connection->outbox_size > maximum_queued_bytes) {
+        dbgln("Emacs: a connection does not read its stream, disconnecting it");
         connection_lost(id);
     }
 }
@@ -1030,6 +1084,7 @@ void EmacsTransport::shutdown()
 {
     // NB: This is not called from a connection's own callbacks, so the connections can go at once.
     m_client = nullptr;
+    m_control_connections.clear();
     m_pending.clear();
     m_retiring.clear();
 
