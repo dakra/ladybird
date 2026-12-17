@@ -204,6 +204,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     on_title_change = [this](auto const&) { schedule_state(); };
     on_url_change = [this](auto const&) { schedule_state(); };
     on_loading_state_change = [this](bool) { schedule_state(); };
+    on_load_start = [this] { ++m_loads_begun; };
 
     on_load_finish = [this](URL::URL const& url) {
         send_state();
@@ -358,6 +359,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
+        m_held_up_wait.clear();
         fail_pending_requests("the page crashed"sv);
         fail_pending_screenshot("the page crashed"sv);
         fail_element_requests("the page crashed"sv);
@@ -378,6 +380,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
         m_hint_clicks.clear();
+        m_held_up_wait.clear();
         fail_pending_requests("the page went to another document"sv);
         // A page that goes on to show the next document still takes the screenshot.
         if (m_pending_screenshot.has_value() && m_pending_screenshot->page != &page())
@@ -2044,9 +2047,25 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
             element_id = id;
     }
     if (element_id.has_value()) {
+        auto& element = m_element_requests.find(*element_id)->value;
+        if (!clicked) {
+            if (page.is_open())
+                page.async_hints_cancel_click(request_id);
+            finish_element_request(*element_id, element.type == "click"sv ? "the element moved or was covered before the click"_string : "the dialog was closed, but the click that it held up did not reach its element"_string);
+            return;
+        }
+        // The page has had the click. A load that began meanwhile is waited for.
+        element.click = 0;
+        element.awaits_load = true;
+        ask_about_element(*element_id);
+        return;
+    }
+    if (m_held_up_wait.has_value() && m_held_up_wait->click == request_id && m_held_up_wait->page.ptr() == &page) {
+        // NB: The click was answered when the dialog held it up. A dialog_closed that waits later hears how it ended.
+        m_held_up_wait->click_reported = true;
+        m_held_up_wait->click_missed = !clicked;
         if (!clicked && page.is_open())
             page.async_hints_cancel_click(request_id);
-        finish_element_request(*element_id, clicked ? Optional<String> {} : "the element moved or was covered before the click"_string);
         return;
     }
 
@@ -2086,8 +2105,14 @@ void EmacsWebView::handle_element_request(StringView type, JsonObject const& obj
         return;
     }
 
+    auto path = type == "screenshot"sv ? object.get_string("path"sv).map([](auto const& path) { return path.to_byte_string(); }) : Optional<ByteString> {};
+    ask_about_element(add_element_request(move(request), type, element.release_value(), move(path)));
+}
+
+u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsProtocol::ElementRequest element, Optional<ByteString> path)
+{
     auto id = m_server.next_request_id();
-    auto timeout = Core::Timer::create_single_shot(element.value().timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
+    auto timeout = Core::Timer::create_single_shot(element.timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
         if (weak_this)
             weak_this->element_request_timed_out(id);
     });
@@ -2099,15 +2124,40 @@ void EmacsWebView::handle_element_request(StringView type, JsonObject const& obj
         ElementRequest {
             .request = move(request),
             .type = MUST(String::from_utf8(type)),
-            .selector = move(element.value().selector),
-            .text = move(element.value().text),
-            .path = type == "screenshot"sv ? object.get_string("path"sv).map([](auto const& path) { return path.to_byte_string(); }) : Optional<ByteString> {},
-            .time = element.value().timeout,
+            .selector = move(element.selector),
+            .text = move(element.text),
+            .path = move(path),
+            .time = element.timeout,
             .timeout = timeout,
             .retry = retry,
         });
     timeout->start();
-    ask_about_element(id);
+    return id;
+}
+
+// Whether the view loads a document or is about to. A navigation is a load from its start, also while the page is asked
+// whether it may be left, which is before the view is told that it loads, and so are a reload and a step through the
+// history while their steps wait or run. With loads_before, the load of a document that was one of that many is none;
+// a navigation that has yet to commit and the steps count all the same.
+bool EmacsWebView::load_is_under_way(Optional<u64> loads_before) const
+{
+    if (has_traversable() && (traversable().has_uncommitted_navigation() || traversable().has_history_steps()))
+        return true;
+    return is_loading() && loads_before != m_loads_begun;
+}
+
+// A dialog is answered at once by a client that shows it without asking, as Emacs does with an alert. One that is still
+// open after this time holds the page up until somebody answers it.
+static constexpr auto dialog_answer_grace = AK::Duration::from_milliseconds(300);
+Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
+{
+    if (MonotonicTime::now() - m_dialog_opened_at < dialog_answer_grace)
+        return {};
+    for (auto const& request : m_open_requests) {
+        if (request.kind == RequestKind::Dialog)
+            return request.id;
+    }
+    return {};
 }
 
 void EmacsWebView::ask_about_element(u64 id)
@@ -2116,13 +2166,30 @@ void EmacsWebView::ask_about_element(u64 id)
     if (found == m_element_requests.end() || !page().is_open())
         return;
     auto& element = found->value;
-    if (element.type == "wait_for_load"sv) {
-        if (is_loading()) {
-            element.obstacle = "loading"_string;
-            element.retry->start();
-        } else {
+    auto is_wait_for_load = element.type == "wait_for_load"sv;
+    if (is_wait_for_load || element.type == "dialog_closed"sv || element.click != 0 || element.awaits_load) {
+        // What is waited for: the page that guards a click to say how it ended, then a load that began since the click
+        // was sent. A wait_for_load waits for any load.
+        auto waits_for_click = element.click != 0;
+        auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
+        if (!waits_for_click && !waits_for_load) {
             finish_element_request(id, {});
+            return;
         }
+        if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value()) {
+            if (is_wait_for_load) {
+                finish_element_request(id, "a dialog holds the page up"_string);
+                return;
+            }
+            // NB: Of two clicks that the dialog holds up, the later one is kept, unless the first has missed.
+            if (!m_held_up_wait.has_value() || m_held_up_wait->dialog != *dialog || (!m_held_up_wait->click_missed && element.click >= m_held_up_wait->click))
+                m_held_up_wait = HeldUpWait { *dialog, element.click, element.asked, element.loads_before };
+            finish_element_request(id, {});
+            return;
+        }
+        if (waits_for_load)
+            element.obstacle = "loading"_string;
+        element.retry->start();
         return;
     }
     element.question = m_server.next_request_id();
@@ -2214,9 +2281,12 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         Gfx::IntPoint position { static_cast<int>(*x), static_cast<int>(*y) };
         if (Gfx::IntRect { {}, viewport_size().to_type<int>() }.contains(position)) {
             element.click = m_server.next_request_id();
+            element.loads_before = m_loads_begun;
             click_guarded(position, [&](Vector<u64> event_ids) {
                 page.async_hints_guard_click(element.click, Web::UniqueNodeID { static_cast<i64>(*node) }, {}, {}, move(event_ids));
             });
+            // NB: A dialog can hold the click up.
+            element.retry->start();
             return;
         }
     }
@@ -2235,7 +2305,13 @@ void EmacsWebView::element_request_timed_out(u64 id)
         // NB: The click does not come after its answer.
         if (element.asked && element.asked->is_open())
             element.asked->async_hints_cancel_click(element.click);
-        error = wire_formatted("the click was not over within {} ms", milliseconds);
+        error = element.type == "click"sv
+            ? wire_formatted("the click was not over within {} ms", milliseconds)
+            : wire_formatted("the dialog was closed, but the click that it held up was not over within {} ms", milliseconds);
+    } else if (element.awaits_load) {
+        error = element.type == "click"sv
+            ? wire_formatted("the click was made, but the page still loads after {} ms", milliseconds)
+            : wire_formatted("the dialog was closed, but the page still loads after {} ms", milliseconds);
     } else if (!element.obstacle.is_empty()) {
         error = wire_formatted("{}, after {} ms", element_error(element.selector, element.text, element.obstacle), milliseconds);
     } else {
@@ -2289,6 +2365,8 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
 
     send(request);
     m_open_requests.append({ id, kind, move(request) });
+    if (kind == RequestKind::Dialog)
+        m_dialog_opened_at = MonotonicTime::now();
     return id;
 }
 
@@ -2376,9 +2454,19 @@ void EmacsWebView::withdraw_page_requests()
 
 void EmacsWebView::handle_dialog_closed(JsonObject const& object)
 {
-    auto request = take_request(RequestKind::Dialog, object);
     auto answer_to = echoed(object, "request"sv);
     auto is_from_control_connection = EmacsServer::control_connection_of(answer_to).has_value();
+    // The answer to a control connection waits as that of a click does, for the time the message names.
+    Optional<EmacsProtocol::ElementRequest> wait;
+    if (is_from_control_connection) {
+        auto parsed = EmacsProtocol::element_request_from("dialog_closed"sv, object);
+        if (parsed.is_error()) {
+            send_error(parsed.error().string_literal(), move(answer_to));
+            return;
+        }
+        wait = parsed.release_value();
+    }
+    auto request = take_request(RequestKind::Dialog, object);
     if (!request.has_value()) {
         // NB: The client can answer a dialog that is gone meanwhile.
         if (is_from_control_connection)
@@ -2389,25 +2477,47 @@ void EmacsWebView::handle_dialog_closed(JsonObject const& object)
         auto cancelled = message("request_cancelled"sv);
         cancelled.set("id"sv, request->id);
         send(cancelled);
-        confirm_command(object);
     }
 
+    Optional<HeldUpWait> held_up;
+    if (wait.has_value() && m_held_up_wait.has_value() && m_held_up_wait->dialog == request->id)
+        held_up = m_held_up_wait.release_value();
     auto accepted = object.get_bool("accepted"sv).value_or(false);
-
-    if (m_before_unload.has_value() && m_before_unload->request_id == request->id) {
+    auto asked_before_unload = m_before_unload.has_value() && m_before_unload->request_id == request->id;
+    if (asked_before_unload) {
         auto before_unload = m_before_unload.release_value();
         before_unload.on_complete(accepted);
-        return;
+    } else if (m_dialog_request_id == request->id) {
+        Optional<Utf16String> prompt_response;
+        if (auto text = object.get_string("text"sv); text.has_value())
+            prompt_response = Utf16String::from_utf8(*text);
+        else
+            prompt_response = m_pending_prompt_text.value_or({});
+        close_pending_dialog(accepted, move(prompt_response));
     }
-    if (m_dialog_request_id != request->id)
+    if (!wait.has_value())
         return;
 
-    Optional<Utf16String> prompt_response;
-    if (auto text = object.get_string("text"sv); text.has_value())
-        prompt_response = Utf16String::from_utf8(*text);
-    else
-        prompt_response = m_pending_prompt_text.value_or({});
-    close_pending_dialog(accepted, move(prompt_response));
+    // What the dialog cut short for a click or an earlier dialog_closed is waited for again. A navigation that asked
+    // whether the page may be left goes on or ends, and is waited for too.
+    auto id = add_element_request(move(answer_to), "dialog_closed"sv, wait.release_value(), {});
+    auto& element = m_element_requests.find(id)->value;
+    if (held_up.has_value()) {
+        if (held_up->click_missed) {
+            finish_element_request(id, "the dialog was closed, but the click that it held up did not reach its element"_string);
+            return;
+        }
+        element.loads_before = held_up->loads_before;
+        if (held_up->click != 0 && !held_up->click_reported && held_up->page && held_up->page->is_open()) {
+            element.click = held_up->click;
+            element.asked = held_up->page;
+        } else {
+            element.awaits_load = true;
+        }
+    } else if (asked_before_unload) {
+        element.awaits_load = true;
+    }
+    ask_about_element(id);
 }
 
 void EmacsWebView::handle_select_closed(JsonObject const& object)

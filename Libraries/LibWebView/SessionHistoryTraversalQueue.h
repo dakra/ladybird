@@ -59,6 +59,8 @@ public:
     bool current_item_is_synchronous_navigation_steps() const { return m_current_item_is_synchronous_navigation_steps; }
 
     bool is_empty() const { return m_algorithm_set.is_empty(); }
+    // No steps wait, and none run.
+    bool is_idle() const { return is_empty() && (!m_running_steps || m_running_steps->is_resolved() || m_running_steps->is_rejected()); }
 
 private:
     void process_queue();

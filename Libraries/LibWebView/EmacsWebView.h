@@ -134,7 +134,8 @@ private:
     };
 
     // A click, fill, wait_for or screenshot of an element. The page is asked again while something is in the way,
-    // until the time is over, also when it goes to another document.
+    // until the time is over, also when it goes to another document. A wait_for_load is one too, and so is a
+    // dialog_closed of a control connection, which waits as a click does once the dialog is closed.
     struct ElementRequest {
         JsonValue request;
         String type;
@@ -148,6 +149,11 @@ private:
         u64 question { 0 };
         u64 click { 0 };
         RefPtr<WebContentPage> asked {};
+        // The loads the view had begun when the click was sent: the load of a document that had begun by then is not
+        // waited for. With none, any load is.
+        Optional<u64> loads_before {};
+        // What is left to wait for is a load.
+        bool awaits_load { false };
         // What was in the way the last time the page answered.
         String obstacle {};
     };
@@ -265,7 +271,10 @@ private:
     // Forgets what a control connection asked for, or without one the client.
     void drop_requests_from(Optional<u64> control_connection);
     void handle_element_request(StringView type, JsonObject const&);
+    u64 add_element_request(JsonValue request, StringView type, EmacsProtocol::ElementRequest, Optional<ByteString> path);
     void ask_about_element(u64 id);
+    bool load_is_under_way(Optional<u64> loads_before = {}) const;
+    Optional<u64> dialog_that_holds_the_page_up() const;
     void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
     void element_request_timed_out(u64 id);
     void finish_element_request(u64 id, Optional<String> error);
@@ -354,6 +363,20 @@ private:
     bool m_console_enabled { false };
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
+    // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
+    // or none when the page had reported it, with what the page has reported since, and the load after it. The
+    // dialog_closed of a control connection that answers the dialog goes on waiting for it.
+    struct HeldUpWait {
+        u64 dialog { 0 };
+        u64 click { 0 };
+        RefPtr<WebContentPage> page;
+        Optional<u64> loads_before;
+        bool click_reported { false };
+        bool click_missed { false };
+    };
+    Optional<HeldUpWait> m_held_up_wait;
+    MonotonicTime m_dialog_opened_at { MonotonicTime::now() };
+    u64 m_loads_begun { 0 };
     // The screenshot that the page has been asked for.
     Optional<PendingScreenshot> m_pending_screenshot;
     // The page's request for the select dropdown that the client was asked about.

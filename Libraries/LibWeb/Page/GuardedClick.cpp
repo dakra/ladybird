@@ -7,6 +7,7 @@
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Node.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/Page/EventHandler.h>
@@ -29,6 +30,34 @@ static Vector<ActiveGuardedClick>& guarded_clicks()
 {
     static NeverDestroyed<Vector<ActiveGuardedClick>> clicks;
     return *clicks;
+}
+
+// A click whose release the page has had, until the tasks queued by then have run.
+struct ReleasedClick {
+    PageId page_id { 0 };
+    u64 serial { 0 };
+    Function<void(bool clicked)> on_finish;
+};
+
+static Vector<ReleasedClick>& released_clicks()
+{
+    static NeverDestroyed<Vector<ReleasedClick>> clicks;
+    return *clicks;
+}
+
+static void finish_once_queued_tasks_have_run(PageId page_id, Function<void(bool clicked)> on_finish)
+{
+    static u64 s_last_serial = 0;
+    auto serial = ++s_last_serial;
+    released_clicks().append({ page_id, serial, move(on_finish) });
+    // NB: The tasks that the release queued, such as the navigation of a form it submitted, run before this one.
+    HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::main_thread_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(serial), [](auto& serial) {
+        auto index = released_clicks().find_first_index_if([&](auto const& released) { return released.serial == serial; });
+        if (!index.has_value())
+            return;
+        auto released = released_clicks().take(*index);
+        released.on_finish(true);
+    }));
 }
 
 static void prune_expired_clicks()
@@ -77,6 +106,7 @@ void cancel_guarded_click(Page& page, u64 request_id)
 void forget_guarded_clicks(PageId page_id)
 {
     guarded_clicks().remove_all_matching([&](auto const& active) { return active.click.page_id == page_id; });
+    released_clicks().remove_all_matching([&](auto const& released) { return released.page_id == page_id; });
 }
 
 GC::Ptr<DOM::Node> node_hit_from_local_root(HTML::LocalNavigable& root, CSSPixelPoint visual_viewport_position)
@@ -107,7 +137,7 @@ static bool hits_target(GuardedClick const& click, DOM::Node const* hit)
         });
 }
 
-GuardedClickDecision decide_guarded_click(Page& page, HTML::LocalNavigable& root, Optional<HTML::CrossProcessId> const& root_id, MouseEvent const& event)
+GuardedClickDecision decide_guarded_click(Page& page, HTML::LocalNavigable& root, Optional<HTML::CrossProcessId> const& root_id, MouseEvent const& event, Function<void()>& after_dispatch)
 {
     prune_expired_clicks();
     auto page_id = page.client().id();
@@ -141,8 +171,11 @@ GuardedClickDecision decide_guarded_click(Page& page, HTML::LocalNavigable& root
         active.pressed_root = root_id;
     if (is_release) {
         auto finished = guarded_clicks().take(*index);
-        if (finished.click.on_finish && finished.click.target.has<UniqueNodeID>())
-            finished.click.on_finish(true);
+        if (finished.click.on_finish && finished.click.target.has<UniqueNodeID>()) {
+            after_dispatch = [page_id, on_finish = move(finished.click.on_finish)]() mutable {
+                finish_once_queued_tasks_have_run(page_id, move(on_finish));
+            };
+        }
     }
     return GuardedClickDecision::Dispatch;
 }

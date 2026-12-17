@@ -609,8 +609,9 @@ void EventLoop::process_input_events() const
             }
             // An event of a click the browser made on an element it chose reaches the page only while it still hits
             // that element, or the frame the element is in.
+            Function<void()> after_guarded_click;
             if (auto const* mouse_event = event.event.get_pointer<Web::MouseEvent>()) {
-                auto decision = decide_guarded_click(page, *root, event.navigable_id, *mouse_event);
+                auto decision = decide_guarded_click(page, *root, event.navigable_id, *mouse_event, after_guarded_click);
                 if (decision == GuardedClickDecision::DropAndCancelPress)
                     (void)page.handle_mousecancel(*root);
                 if (decision == GuardedClickDecision::Drop || decision == GuardedClickDecision::DropAndCancelPress) {
@@ -679,6 +680,8 @@ void EventLoop::process_input_events() const
                 [&](Web::PinchEvent& pinch_event) {
                     return page.handle_pinch_event(*root, pinch_event, &remote_target);
                 });
+            if (after_guarded_click)
+                after_guarded_click();
 
             finish_handling_coalesced_input_events(event);
 

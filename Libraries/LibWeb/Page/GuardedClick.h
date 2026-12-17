@@ -37,8 +37,9 @@ struct GuardedClick {
     // The pointer move, the press and the release, in that order.
     Vector<u64> event_ids;
     MonotonicTime expiry;
-    // Called once: with false when the click ended without its release, with true when the release reached the
-    // element (for a click whose target is an element).
+    // Called once: with false when the click ended without its release. For a click whose target is an element, with
+    // true once the page has had the release and the tasks queued until then, such as the navigation of a form the click
+    // submits, have run.
     Function<void(bool clicked)> on_finish;
 };
 
@@ -57,7 +58,8 @@ enum class GuardedClickDecision : u8 {
     DropAndCancelPress,
 };
 
-GuardedClickDecision decide_guarded_click(Page&, HTML::LocalNavigable& root, Optional<HTML::CrossProcessId> const& root_id, MouseEvent const&);
+// For the release of a click that reached its element, after_dispatch is what to call once the page has had the event.
+GuardedClickDecision decide_guarded_click(Page&, HTML::LocalNavigable& root, Optional<HTML::CrossProcessId> const& root_id, MouseEvent const&, Function<void()>& after_dispatch);
 
 // What a mouse event at the position would hit, starting from the local root's document and going into the documents of
 // same-process frames, as event dispatch does. Over a frame another process hosts, that is the frame's container.

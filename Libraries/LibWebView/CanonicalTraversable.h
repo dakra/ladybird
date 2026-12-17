@@ -91,6 +91,9 @@ public:
     u64 next_sequence_number() { return m_next_sequence_number++; }
     void abandon_history_operations();
     bool has_unactivated_load() const;
+    // Steps of the session history traversal queue wait or run: a reload or a traversal is among them before its load
+    // begins.
+    bool has_history_steps() const { return !m_history_traversal_queue.is_idle(); }
 
     RefPtr<WebContentPage> page_hosting(CanonicalNavigable const&) const;
 

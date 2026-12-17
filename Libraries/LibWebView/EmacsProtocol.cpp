@@ -131,7 +131,7 @@ ErrorOr<Eval> eval_from(JsonObject const& object)
 
 ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& object)
 {
-    if (type == "wait_for_load"sv)
+    if (type.is_one_of("wait_for_load"sv, "dialog_closed"sv))
         return ElementRequest { {}, {}, TRY(timeout_from(object)) };
     auto selector = object.get_string("selector"sv);
     if (!selector.has_value())

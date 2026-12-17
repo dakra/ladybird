@@ -785,6 +785,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("source"sv);
     if (m_transport->kind() == EmacsTransport::Kind::Socket)
         features.must_append("control"sv);
+    features.must_append("click_load"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;
