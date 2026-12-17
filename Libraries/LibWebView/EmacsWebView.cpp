@@ -71,6 +71,15 @@ static constexpr int maximum_history_delta = 10'000;
 
 static constexpr size_t maximum_favicon_bytes = 1 * MiB;
 
+// How much of what the consoles of a view's pages output the view keeps, and how many messages an answer has when the
+// request names no limit.
+static constexpr size_t maximum_kept_console_messages = 1000;
+static constexpr size_t maximum_kept_console_bytes = 4 * MiB;
+static constexpr size_t maximum_console_url_bytes = 2048;
+static constexpr u64 default_console_messages_limit = 100;
+// NB: The latest message is always kept.
+static_assert(maximum_text_bytes + 2 * maximum_console_url_bytes <= maximum_kept_console_bytes);
+
 static constexpr auto popup_url_timeout = AK::Duration::from_seconds(2);
 
 // A dialog is answered at once by a client that shows it without asking, as Emacs does with an alert. One that is still
@@ -140,6 +149,12 @@ static int integer(JsonObject const& object, StringView key, int fallback = 0)
     return static_cast<int>(clamp(round(*value), -2147483647.0, 2147483647.0));
 }
 
+// The URL of a page as a console message has it, which is enough to tell the page by.
+static String console_url(URL::URL const& url)
+{
+    return EmacsProtocol::wire_text(url.serialize(), maximum_console_url_bytes);
+}
+
 static JsonValue string_or_null(Optional<String> const& string)
 {
     if (string.has_value())
@@ -196,6 +211,8 @@ NonnullOwnPtr<EmacsWebView> EmacsWebView::create(Core::AnonymousBuffer theme, We
     // NB: A view renders only while a client is there to see it.
     MUST(view->initialize_tab(Web::HTML::VisibilityState::Hidden, traversable));
     view->set_presents_from_cpu_memory(true);
+    // The view keeps what the consoles of its pages output, for who asks later.
+    view->start_sending_console_output(true, true);
     return view;
 }
 
@@ -305,26 +322,34 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
 
     on_console_message = [this](ConsoleOutput output) {
-        if (!m_console_enabled)
-            return;
-
-        auto console = message("console"sv);
+        ConsoleMessage kept;
+        kept.time = output.timestamp;
+        kept.url = console_url(url());
+        auto set_location = [&](StackFrame const& frame) {
+            // NB: The lines of a script without a name, as that of an event handler attribute, are not those of
+            //     something that its reader could look up.
+            if (!frame.file.has_value() || frame.file->is_empty())
+                return;
+            kept.file = EmacsProtocol::wire_text(*frame.file, maximum_console_url_bytes);
+            kept.line = frame.line;
+            kept.column = frame.column;
+        };
         output.output.visit(
             [&](ConsoleLog const& log) {
-                auto level = "log"sv;
+                kept.level = "log"sv;
                 switch (log.level) {
                 case ConsoleLogLevel::Assert:
                 case ConsoleLogLevel::Error:
-                    level = "error"sv;
+                    kept.level = "error"sv;
                     break;
                 case ConsoleLogLevel::Warn:
-                    level = "warn"sv;
+                    kept.level = "warn"sv;
                     break;
                 case ConsoleLogLevel::Info:
-                    level = "info"sv;
+                    kept.level = "info"sv;
                     break;
                 case ConsoleLogLevel::Debug:
-                    level = "debug"sv;
+                    kept.level = "debug"sv;
                     break;
                 default:
                     break;
@@ -342,20 +367,23 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
                     else
                         text.append(argument.serialized());
                 }
-                console.set("level"sv, level);
-                console.set("text"sv, wire_text(text.string_view()));
+                kept.text = wire_text(text.string_view());
             },
             [&](ConsoleError const& error) {
-                console.set("level"sv, "error"sv);
-                console.set("text"sv, wire_formatted("{}: {}", error.name, error.message));
+                kept.level = "error"sv;
+                kept.text = wire_formatted("{}: {}", error.name, error.message);
+                if (!error.trace.is_empty())
+                    set_location(error.trace.first());
             },
             [&](ConsoleTrace const& trace) {
-                console.set("level"sv, "trace"sv);
-                console.set("text"sv, wire_text(trace.label));
+                kept.level = "trace"sv;
+                kept.text = wire_text(trace.label);
+                if (!trace.stack.is_empty())
+                    set_location(trace.stack.first());
             },
             [](ConsoleGroupEnd const&) { });
-        if (console.has("text"sv))
-            send(console);
+        if (!kept.level.is_empty())
+            keep_console_message(move(kept));
     };
 
     on_web_content_crashed = [this](WebContentCrashReason reason) {
@@ -784,6 +812,7 @@ void EmacsWebView::add_state_to(JsonObject& answer) const
         answer.set("status"sv, *status);
     if (auto error = load_error(); error.has_value())
         answer.set("load_error"sv, error.release_value());
+    answer.set("errors"sv, m_console_error_count);
 }
 
 JsonObject EmacsWebView::description() const
@@ -928,6 +957,8 @@ void EmacsWebView::client_changed()
         if (auto permission = m_permission_requests.get(request.id); permission.has_value())
             did_show_permission_prompt(*permission);
     }
+    if (m_console_enabled)
+        send_kept_console_messages_to_client();
     schedule_frame_flush();
 }
 
@@ -1237,7 +1268,10 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         handle_element_request(type, object);
     } else if (type == "set_console"sv) {
         m_console_enabled = object.get_bool("enabled"sv).value_or(false);
-        start_sending_console_output(m_console_enabled, m_console_enabled);
+        if (m_console_enabled)
+            send_kept_console_messages_to_client();
+    } else if (type == "request_console"sv) {
+        handle_request_console(object);
     } else if (type == "hints"sv) {
         handle_hints(object);
     } else if (type == "hints_narrow"sv) {
@@ -1567,6 +1601,93 @@ void EmacsWebView::handle_complete(JsonObject const& object)
         completions.set("prefix"sv, move(prefix));
         weak_this->send(completions);
     });
+}
+
+void EmacsWebView::keep_console_message(ConsoleMessage kept)
+{
+    ++m_console_message_count;
+    if (kept.level == "error"sv)
+        ++m_console_error_count;
+    m_console_bytes += kept.size();
+    m_console_messages.append(move(kept));
+    while (m_console_messages.size() > maximum_kept_console_messages || m_console_bytes > maximum_kept_console_bytes)
+        m_console_bytes -= m_console_messages.take_first().size();
+
+    // NB: While no client knows the view, the messages wait for the next one.
+    if (m_console_enabled && m_client_knows_view) {
+        send_to_client(m_console_messages.last());
+        m_console_messages_sent_to_client = m_console_message_count;
+    }
+}
+
+void EmacsWebView::send_to_client(ConsoleMessage const& kept)
+{
+    auto console = message("console"sv);
+    console.set("level"sv, kept.level);
+    console.set("text"sv, kept.text);
+    send(console);
+}
+
+// The client gets every message once: those that came while it did not take them when it next does.
+void EmacsWebView::send_kept_console_messages_to_client()
+{
+    auto number = m_console_message_count - m_console_messages.size();
+    for (auto const& kept : m_console_messages) {
+        if (++number > m_console_messages_sent_to_client)
+            send_to_client(kept);
+    }
+    m_console_messages_sent_to_client = m_console_message_count;
+}
+
+void EmacsWebView::handle_request_console(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    auto since = object.get_u64("since"sv);
+    auto limit = object.get_u64("limit"sv);
+    if (request.is_null()) {
+        send_error("request_console needs a request"sv);
+        return;
+    }
+    if ((object.has("since"sv) && !since.has_value()) || (object.has("limit"sv) && limit.value_or(0) < 1)) {
+        send_error("request_console needs whole numbers for since and limit, and a limit of at least 1"sv, request);
+        return;
+    }
+
+    // NB: The messages are numbered from 1 in the order they came, and the last one kept is the last one that came.
+    auto before_kept = m_console_message_count - m_console_messages.size();
+    auto total = m_console_message_count - clamp(since.value_or(0), before_kept, m_console_message_count);
+    auto to_skip = m_console_messages.size() - min(total, limit.value_or(default_console_messages_limit));
+
+    // NB: Most messages are of the page that the view shows, whose URL the reader has.
+    auto url_of_view = console_url(displayed_url());
+    JsonArray messages;
+    for (auto const& kept : m_console_messages) {
+        if (to_skip > 0) {
+            --to_skip;
+            continue;
+        }
+        JsonObject entry;
+        entry.set("level"sv, kept.level);
+        entry.set("text"sv, kept.text);
+        entry.set("time"sv, kept.time.milliseconds_since_epoch());
+        if (kept.url != url_of_view)
+            entry.set("url"sv, kept.url);
+        if (kept.file.has_value())
+            entry.set("file"sv, *kept.file);
+        if (kept.line.has_value())
+            entry.set("line"sv, *kept.line);
+        if (kept.column.has_value())
+            entry.set("column"sv, *kept.column);
+        messages.must_append(move(entry));
+    }
+
+    auto answer = message("console_messages"sv);
+    answer.set("request"sv, move(request));
+    answer.set("messages"sv, move(messages));
+    answer.set("next"sv, m_console_message_count);
+    answer.set("total"sv, total);
+    answer.set("dropped"sv, before_kept - min(before_kept, since.value_or(0)));
+    send(answer);
 }
 
 void EmacsWebView::handle_request_source(JsonObject const& object)

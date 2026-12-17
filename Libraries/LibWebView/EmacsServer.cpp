@@ -631,7 +631,8 @@ void EmacsServer::handle_control(JsonObject const& message)
         "mouse"sv, "key"sv, "text"sv, "set_viewport"sv, "set_visibility"sv, "set_focus"sv, "load"sv, "load_html"sv,
         "reload"sv, "stop"sv, "history"sv, "zoom"sv, "find"sv, "find_step"sv, "edit"sv, "paste"sv,
         "request_selection"sv, "screenshot"sv, "eval"sv, "complete"sv, "click"sv, "fill"sv, "wait_for"sv,
-        "wait_for_load"sv, "set_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv, "hints_end"sv
+        "wait_for_load"sv, "set_console"sv, "request_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv,
+        "hints_end"sv
     };
     if (type->starts_with_bytes("hints"sv) && commands.contains_slow(type->bytes_as_string_view())) {
         // NB: An error that answers a hints message names the session it did.
@@ -687,7 +688,8 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
     }
 
     if (!type.is_one_of("click"sv, "dialog_closed"sv, "eval"sv, "fill"sv, "load"sv, "load_html"sv, "reload"sv,
-            "request_selection"sv, "request_source"sv, "screenshot"sv, "stop"sv, "wait_for"sv, "wait_for_load"sv)) {
+            "request_console"sv, "request_selection"sv, "request_source"sv, "screenshot"sv, "stop"sv, "wait_for"sv,
+            "wait_for_load"sv)) {
         send_error({}, ByteString::formatted("not a message for a control connection: {}", type), move(request));
         return;
     }
@@ -796,6 +798,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("click_load"sv);
     features.must_append("load_result"sv);
     features.must_append("answer_state"sv);
+    features.must_append("console_messages"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

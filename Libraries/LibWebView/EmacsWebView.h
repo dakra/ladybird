@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/DoublyLinkedList.h>
 #include <AK/HashMap.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -40,7 +41,8 @@ public:
     JsonObject description() const;
 
     // A client that just finished its handshake knows nothing of the view: it gets the state, every request still
-    // waiting for an answer, and a whole frame.
+    // waiting for an answer, the console messages that came without a client while the console was on, and a whole
+    // frame.
     void client_changed();
     void client_went_away();
     // Nobody waits for the answers to what the connection asked any more.
@@ -273,6 +275,7 @@ private:
     void did_evaluate_script(WebContentPage&, u64 request_id, bool threw, String const& json_or_message);
     void handle_complete(JsonObject const&);
     void handle_request_source(JsonObject const&);
+    void handle_request_console(JsonObject const&);
     void did_get_document_source(WebContentPage&, u64 request_id, bool failed, String const& source_or_message);
     void fail_pending_requests(StringView text);
     void fail_requests_that_a_dialog_holds_up();
@@ -368,7 +371,38 @@ private:
     int m_click_count { 1 };
 
     String m_find_query;
+
+    // A message that the console of a page of the view output.
+    struct ConsoleMessage {
+        StringView level;
+        String text;
+        UnixDateTime time;
+        // The URL of the page that the view showed then.
+        String url;
+        // Where the script was, for an error that was thrown and a trace.
+        Optional<String> file;
+        Optional<size_t> line;
+        Optional<size_t> column;
+
+        size_t size() const
+        {
+            return text.byte_count() + url.byte_count() + file.map([](auto const& file) { return file.byte_count(); }).value_or(0);
+        }
+    };
+    void keep_console_message(ConsoleMessage);
+    void send_to_client(ConsoleMessage const&);
+    void send_kept_console_messages_to_client();
+
+    // Whether the client takes the console's messages as they come.
     bool m_console_enabled { false };
+    // The latest messages of the console. A message has the number of messages that came up to it as its number, so
+    // the last one has m_console_message_count.
+    DoublyLinkedList<ConsoleMessage> m_console_messages;
+    size_t m_console_bytes { 0 };
+    u64 m_console_message_count { 0 };
+    u64 m_console_error_count { 0 };
+    // The number of the last message that a client has been sent.
+    u64 m_console_messages_sent_to_client { 0 };
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
     // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
