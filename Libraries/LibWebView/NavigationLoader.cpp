@@ -582,6 +582,11 @@ void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent co
         return;
     }
     auto placed = placed_or_error.release_value();
+    if (auto const* error_page = m_document_content->get_pointer<Web::HTML::NavigationErrorPage>())
+        placed.document->set_load_failure(error_page->message);
+    else
+        placed.document->set_response_status(m_result->navigation_params.get<NavigationParams>().response->status());
+
     // The RequestServer keeps a connection pool per client. Keep the one that fetched the top-level
     // document alive so the next navigation in this tab can reuse its connections.
     if (placed.document->is_top_level() && m_response_body_client && m_response_body_client->sites().has_value())

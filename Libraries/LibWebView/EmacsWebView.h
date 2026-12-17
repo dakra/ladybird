@@ -50,6 +50,10 @@ public:
     bool is_visible_to_client() const { return m_client_knows_view && m_visible_to_client; }
     // The dialog that the page waits in, as the client was asked about it, or null.
     JsonValue open_dialog_message() const;
+    // How the load of the page that the view shows ended: the reason when the browser's error page stands in for it,
+    // and the status of its response when it was made from one.
+    Optional<String> load_error() const;
+    Optional<u16> response_status() const;
     // The client cannot map the segment of this view, or of another one: frames take the stream from now on.
     void client_cannot_use_shared_memory();
     void client_stopped_using_shared_memory();
@@ -154,6 +158,7 @@ private:
         Optional<u64> loads_before {};
         // What is left to wait for is a load.
         bool awaits_load { false };
+        bool waited_for_load { false };
         // What was in the way the last time the page answered.
         String obstacle {};
     };
@@ -277,7 +282,7 @@ private:
     Optional<u64> dialog_that_holds_the_page_up() const;
     void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
     void element_request_timed_out(u64 id);
-    void finish_element_request(u64 id, Optional<String> error);
+    void finish_element_request(u64 id, Optional<String> error, Optional<u16> status = {});
     void fail_element_requests(StringView text);
     // Clicks the primary button at the point in the viewport, once the guards of the click know its events.
     void click_guarded(Gfx::IntPoint, Function<void(Vector<u64> event_ids)> const& guard);

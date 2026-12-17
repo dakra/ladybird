@@ -704,6 +704,10 @@ void EmacsServer::handle_request_views(JsonObject const& message)
         auto description = view->description();
         description.set("visible"sv, view->is_visible_to_client());
         description.set("dialog"sv, view->open_dialog_message());
+        if (auto status = view->response_status(); status.has_value())
+            description.set("status"sv, *status);
+        if (auto error = view->load_error(); error.has_value())
+            description.set("load_error"sv, error.release_value());
         views.must_append(move(description));
     }
     JsonObject answer;
@@ -786,6 +790,7 @@ JsonObject EmacsServer::welcome() const
     if (m_transport->kind() == EmacsTransport::Kind::Socket)
         features.must_append("control"sv);
     features.must_append("click_load"sv);
+    features.must_append("load_result"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

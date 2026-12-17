@@ -155,6 +155,13 @@ public:
     bool is_the_browsers_own() const { return m_is_the_browsers_own; }
     void set_is_the_browsers_own() { m_is_the_browsers_own = true; }
 
+    // How the navigation that made the document ended: with the status of the response the document is made from, or
+    // with the reason why the browser's error page stands in for it.
+    Optional<u16> response_status() const { return m_response_status; }
+    void set_response_status(u16 status) { m_response_status = status; }
+    Optional<Utf16String> const& load_failure() const { return m_load_failure; }
+    void set_load_failure(Utf16String reason) { m_load_failure = move(reason); }
+
     // The UUID of the WebExtension whose page this is, if its origin is that of an extension: a document created from
     // one of its URLs, or one that inherited the origin of such a document.
     Optional<String> const& extension_uuid() const { return m_extension_uuid; }
@@ -193,6 +200,8 @@ private:
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };
     bool m_is_the_browsers_own { false };
+    Optional<u16> m_response_status;
+    Optional<Utf16String> m_load_failure;
     Optional<String> m_web_ui_host;
     Optional<String> m_extension_uuid;
     String m_content_script_precursor;

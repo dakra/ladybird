@@ -755,6 +755,20 @@ JsonValue EmacsWebView::open_dialog_message() const
     return {};
 }
 
+Optional<String> EmacsWebView::load_error() const
+{
+    if (!has_traversable())
+        return {};
+    return traversable().active_document().load_failure().map([](auto const& reason) { return wire_text(reason); });
+}
+
+Optional<u16> EmacsWebView::response_status() const
+{
+    if (!has_traversable())
+        return {};
+    return traversable().active_document().response_status();
+}
+
 JsonObject EmacsWebView::description() const
 {
     JsonObject object;
@@ -2173,7 +2187,14 @@ void EmacsWebView::ask_about_element(u64 id)
         auto waits_for_click = element.click != 0;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
         if (!waits_for_click && !waits_for_load) {
-            finish_element_request(id, {});
+            // The answer says how the page that the view shows was loaded.
+            if (auto error = load_error(); error.has_value() && (is_wait_for_load || element.waited_for_load)) {
+                auto before = is_wait_for_load ? ""sv : element.type == "click"sv ? "the click was made, but "sv
+                                                                                  : "the dialog was closed, but "sv;
+                finish_element_request(id, wire_formatted("{}the page could not be loaded: {}", before, *error));
+                return;
+            }
+            finish_element_request(id, {}, is_wait_for_load ? response_status() : Optional<u16> {});
             return;
         }
         if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value()) {
@@ -2187,8 +2208,10 @@ void EmacsWebView::ask_about_element(u64 id)
             finish_element_request(id, {});
             return;
         }
-        if (waits_for_load)
+        if (waits_for_load) {
             element.obstacle = "loading"_string;
+            element.waited_for_load = true;
+        }
         element.retry->start();
         return;
     }
@@ -2320,7 +2343,7 @@ void EmacsWebView::element_request_timed_out(u64 id)
     finish_element_request(id, move(error));
 }
 
-void EmacsWebView::finish_element_request(u64 id, Optional<String> error)
+void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Optional<u16> status)
 {
     auto element = m_element_requests.take(id);
     if (!element.has_value())
@@ -2333,6 +2356,8 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error)
     }
     auto done = message("done"sv);
     done.set("request"sv, move(element->request));
+    if (status.has_value())
+        done.set("status"sv, *status);
     send(done);
 }
 
