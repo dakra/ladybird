@@ -51,7 +51,8 @@ u64 next_ref(Web::Page&, u64 first_new_ref);
 // local root that the element is in, that root as "navigable" (PageHints::name_of_root) and the element as "node", and
 // "screenshot" answers "node" with the element, the root, and as "in_frame" whether the element is in another document
 // than the top-level one of the page. A "covered" for a click or a hover names the root too. An answer of
-// "bad_selector", "not_fillable" or "no_option" is final, and so is "stale" when no process of the page has the ref.
+// "bad_selector", "not_fillable", "no_option" or "not_taken" is final, and so is "stale" when no process of the page has
+// the ref.
 // Three actions are about no element. "ready" answers "done" when nothing holds the page up. "place_frames" is about
 // the frames in the documents of this process whose documents other processes host: it tells the UI process where
 // each one is that shows, which the process that hosts the frame's document learns from it, and answers "done" with

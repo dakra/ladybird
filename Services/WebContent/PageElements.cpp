@@ -77,6 +77,41 @@ static bool has_focus(Web::Page& page, Web::DOM::Element const& element)
     return document.focused_area().ptr() == &element && navigable && page.focused_navigable().ptr() == navigable.ptr();
 }
 
+// Whether the value of an input is one that a user picks and does not type: a date or a time, a colour, a place on a
+// slider.
+static bool has_a_picked_value(Web::HTML::HTMLInputElement const& input)
+{
+    using Type = Web::HTML::HTMLInputElement::TypeAttributeState;
+    return input.has_date_picker() || first_is_one_of(input.type_state(), Type::Color, Type::Range);
+}
+
+// Gives such an input the value that the text is, as a user does who picks it.
+static JsonValue pick(Web::HTML::HTMLInputElement& input, Utf16String const& text)
+{
+    using Type = Web::HTML::HTMLInputElement::TypeAttributeState;
+    if (!input.is_mutable())
+        return answer("read_only"sv);
+    focus(input);
+    if (input.type_state() == Type::Color) {
+        // NB: A colour that is picked for an input has no alpha.
+        auto color = Gfx::Color::from_string(text.to_utf8());
+        if (!color.has_value() || color->alpha() != 255)
+            return answer("not_taken"sv);
+        input.did_pick_color(color, Web::HTML::ColorPickerUpdateState::Closed);
+    } else if (input.type_state() == Type::Range) {
+        auto number = text.to_number<double>();
+        if (!number.has_value() || !isfinite(*number))
+            return answer("not_taken"sv);
+        input.set_slider_value_from_user(*number, Web::HTML::HTMLInputElement::CommitChange::Yes);
+    } else {
+        input.did_pick_date(text);
+        // NB: A text that is no value of an input for a date or a time leaves it without one.
+        if (input.value().is_empty() && !text.is_empty())
+            return answer("not_taken"sv);
+    }
+    return answer("done"sv);
+}
+
 static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String const& text)
 {
     if (auto* select = as_if<Web::HTML::HTMLSelectElement>(element)) {
@@ -85,12 +120,17 @@ static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String c
             return answer("no_option"sv);
         return answer("done"sv);
     }
+    if (auto* input = as_if<Web::HTML::HTMLInputElement>(element); input && has_a_picked_value(*input))
+        return pick(*input, text);
     if (!PageHints::is_text_field(element))
         return answer(is_read_only_text_field(element) ? "read_only"sv : "not_fillable"sv);
 
     focus(element);
     if (!has_focus(page, element))
         return answer("unfocused"sv);
+    // NB: A page can make an input for a date of a text field that gets the focus, to show a placeholder until then.
+    if (auto* input = as_if<Web::HTML::HTMLInputElement>(element); input && has_a_picked_value(*input))
+        return pick(*input, text);
     auto& navigable = *element.document().navigable();
     navigable.select_all();
     navigable.event_handler().insert_typed_text(text);
