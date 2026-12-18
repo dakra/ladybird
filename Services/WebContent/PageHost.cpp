@@ -11,6 +11,7 @@
 
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/PageClient.h>
+#include <WebContent/PageElements.h>
 #include <WebContent/PageHints.h>
 #include <WebContent/PageHost.h>
 #include <WebContent/WebContentCompositorHost.h>
@@ -74,6 +75,7 @@ void PageHost::remove_page(Badge<PageClient>, Web::PageId page_id)
         page.value()->page().hover_link().set_send({});
     }
     m_pages.remove(page_id);
+    PageElements::forget(page_id);
     PageHints::forget(page_id);
 }
 

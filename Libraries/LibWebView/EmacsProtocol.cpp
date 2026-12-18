@@ -129,17 +129,53 @@ ErrorOr<Eval> eval_from(JsonObject const& object)
     return eval;
 }
 
+Optional<u64> ref_from(StringView ref)
+{
+    if (ref.length() < 2 || ref[0] != 'e' || !all_of(ref.substring_view(1), is_ascii_digit))
+        return {};
+    return ref.substring_view(1).to_number<u64>(TrimWhitespace::No);
+}
+
 ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& object)
 {
-    if (type.is_one_of("wait_for_load"sv, "dialog_closed"sv))
-        return ElementRequest { {}, {}, TRY(timeout_from(object)) };
-    auto selector = object.get_string("selector"sv);
-    if (!selector.has_value())
-        return Error::from_string_literal("a selector is needed");
-    auto text = object.get_string("text"sv);
-    if (type == "fill"sv && !text.has_value())
-        return Error::from_string_literal("fill needs a text");
-    return ElementRequest { selector.release_value(), type == "fill"sv ? text.release_value() : String {}, TRY(timeout_from(object)) };
+    ElementRequest request;
+    if (type.is_one_of("wait_for_load"sv, "dialog_closed"sv)) {
+        request.timeout = TRY(timeout_from(object));
+        return request;
+    }
+
+    auto is_snapshot = type == "request_snapshot"sv;
+    if (auto selector = object.get_string("selector"sv); selector.has_value())
+        request.selector = *selector;
+    if (object.has("ref"sv)) {
+        if (object.has("selector"sv))
+            return Error::from_string_literal("a selector or a ref is needed, not both");
+        if (auto ref = object.get_string("ref"sv); ref.has_value())
+            request.ref = ref_from(*ref);
+        if (!request.ref.has_value())
+            return Error::from_string_literal("a ref is e and a number, as a snapshot gives it");
+    } else if (!request.selector.has_value() && is_snapshot && object.has("selector"sv)) {
+        return Error::from_string_literal("the selector is not a string");
+    } else if (!request.selector.has_value() && !is_snapshot) {
+        return Error::from_string_literal("a selector or a ref is needed");
+    }
+
+    if (type == "fill"sv) {
+        auto text = object.get_string("text"sv);
+        if (!text.has_value())
+            return Error::from_string_literal("fill needs a text");
+        request.text = text.release_value();
+    }
+    if (is_snapshot) {
+        auto offset = object.get_u64("offset"sv);
+        auto limit = object.get_u64("limit"sv);
+        if ((object.has("offset"sv) && !offset.has_value()) || (object.has("limit"sv) && limit.value_or(0) < 1))
+            return Error::from_string_literal("request_snapshot needs whole numbers for offset and limit, and a limit of at least 1");
+        request.offset = offset.value_or(0);
+        request.limit = min(limit.value_or(default_snapshot_bytes), maximum_snapshot_bytes);
+    }
+    request.timeout = TRY(timeout_from(object));
+    return request;
 }
 
 ErrorOr<JsonValue> eval_value_from_json(StringView json)

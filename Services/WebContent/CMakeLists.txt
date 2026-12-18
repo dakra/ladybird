@@ -6,6 +6,7 @@ set(SOURCES
     PageElements.cpp
     PageHints.cpp
     PageHost.cpp
+    PageOutline.cpp
     TestConnection.cpp
     WebContentCompositorHost.cpp
     WebDriverBiDi.cpp

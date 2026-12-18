@@ -117,6 +117,7 @@
 #include <WebContent/PageElements.h>
 #include <WebContent/PageHints.h>
 #include <WebContent/PageHost.h>
+#include <WebContent/PageOutline.h>
 #include <WebContent/TestConnection.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentCompositorHost.h>
@@ -2222,10 +2223,17 @@ void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, 
     });
 }
 
-void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Utf16String text)
+void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Optional<u64> ref, Utf16String text)
 {
     auto page = this->page(page_id);
-    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, text) : JsonValue {};
+    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, ref, text) : JsonValue {};
+    async_did_act_on_element(page_id, request_id, move(result));
+}
+
+void ConnectionFromClient::outline_page(Web::PageId page_id, u64 request_id, Optional<Utf16String> selector, Optional<u64> ref, u64 first_new_ref, u64 offset, u64 limit)
+{
+    auto page = this->page(page_id);
+    auto result = page.has_value() ? PageOutline::outline(page->page(), selector, ref, first_new_ref, offset, limit) : JsonValue {};
     async_did_act_on_element(page_id, request_id, move(result));
 }
 

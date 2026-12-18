@@ -1300,7 +1300,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         handle_eval(object);
     } else if (type == "complete"sv) {
         handle_complete(object);
-    } else if (type == "click"sv || type == "fill"sv || type == "wait_for"sv || type == "wait_for_load"sv) {
+    } else if (type.is_one_of("click"sv, "fill"sv, "wait_for"sv, "wait_for_load"sv, "request_snapshot"sv)) {
         handle_element_request(type, object);
     } else if (type == "set_console"sv) {
         m_console_enabled = object.get_bool("enabled"sv).value_or(false);
@@ -2356,7 +2356,10 @@ u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsP
             .request = move(request),
             .type = MUST(String::from_utf8(type)),
             .selector = move(element.selector),
+            .ref = element.ref,
             .text = move(element.text),
+            .offset = element.offset,
+            .limit = element.limit,
             .path = move(path),
             .time = element.timeout,
             .timeout = timeout,
@@ -2453,25 +2456,35 @@ void EmacsWebView::ask_about_element(u64 id)
     }
     element.question = m_server.next_request_id();
     element.asked = page();
-    page().async_act_on_element(element.question, element.type, Utf16String::from_utf8(element.selector), Utf16String::from_utf8(element.text));
+    auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
+    if (element.type == "request_snapshot"sv)
+        page().async_outline_page(element.question, move(selector), element.ref, m_next_ref, element.offset, element.limit);
+    else
+        page().async_act_on_element(element.question, element.type, selector.value_or({}), element.ref, Utf16String::from_utf8(element.text));
 }
 
-static String element_error(StringView selector, StringView text, StringView obstacle)
+String EmacsWebView::element_error(ElementRequest const& element, StringView obstacle)
 {
+    auto selector = element.selector.value_or({});
+    // The element, as the message names it.
+    auto found = element.ref.has_value() ? wire_formatted("e{}", *element.ref) : wire_formatted("what {} finds", selector);
+
     if (obstacle == "loading"sv)
         return "the page still loads"_string;
+    if (obstacle == "stale"sv)
+        return wire_formatted("{} names no element of the page as it is now: take a new snapshot for the refs of the page", found);
     if (obstacle == "missing"sv)
-        return wire_formatted("nothing matches {}", selector);
+        return element.selector.has_value() ? wire_formatted("nothing matches {}", selector) : "the view has no page"_string;
     if (obstacle == "hidden"sv)
-        return wire_formatted("nothing that matches {} shows", selector);
+        return element.ref.has_value() ? wire_formatted("{} does not show", found) : wire_formatted("nothing that matches {} shows", selector);
     if (obstacle == "disabled"sv)
-        return wire_formatted("what {} finds is disabled", selector);
+        return wire_formatted("{} is disabled", found);
     if (obstacle == "read_only"sv)
-        return wire_formatted("what {} finds is read-only", selector);
+        return wire_formatted("{} is read-only", found);
     if (obstacle == "covered"sv)
-        return wire_formatted("what {} finds is covered", selector);
+        return wire_formatted("{} is covered", found);
     if (obstacle == "unfocused"sv)
-        return wire_formatted("what {} finds does not keep the focus", selector);
+        return wire_formatted("{} does not keep the focus", found);
     if (obstacle == "dialog"sv)
         return "a dialog holds the page up"_string;
     if (obstacle == "paused"sv)
@@ -2479,9 +2492,9 @@ static String element_error(StringView selector, StringView text, StringView obs
     if (obstacle == "bad_selector"sv)
         return wire_formatted("{} is not a selector", selector);
     if (obstacle == "not_fillable"sv)
-        return wire_formatted("what {} finds is neither a text field nor a select", selector);
+        return wire_formatted("{} is neither a text field nor a select", found);
     if (obstacle == "no_option"sv)
-        return wire_formatted("the select that {} finds has no option {} to choose", selector, text);
+        return element.ref.has_value() ? wire_formatted("{} has no option {} to choose", found, element.text) : wire_formatted("the select that {} finds has no option {} to choose", selector, element.text);
     return "the page gave an answer that cannot be used"_string;
 }
 
@@ -2518,9 +2531,25 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         element.retry->start();
         return;
     }
-    if (status.is_one_of("bad_selector"sv, "not_fillable"sv, "no_option"sv, "unfocused"sv)) {
-        finish_element_request(*id, element_error(element.selector, element.text, status));
+    if (status.is_one_of("bad_selector"sv, "stale"sv, "not_fillable"sv, "no_option"sv, "unfocused"sv)) {
+        finish_element_request(*id, element_error(element, status));
         return;
+    }
+
+    if (status == "outline"sv && element.type == "request_snapshot"sv) {
+        auto text = answer->get_string("text"sv);
+        auto total = answer->get_u64("total"sv);
+        auto next_ref = answer->get_u64("next_ref"sv);
+        if (text.has_value() && total.has_value() && next_ref.has_value()) {
+            m_next_ref = max(m_next_ref, *next_ref);
+            auto snapshot = message("snapshot"sv);
+            snapshot.set("text"sv, text.release_value());
+            snapshot.set("total"sv, *total);
+            if (auto next = answer->get_u64("next"sv); next.has_value())
+                snapshot.set("next"sv, *next);
+            finish_element_request(*id, {}, {}, move(snapshot));
+            return;
+        }
     }
 
     auto node = answer ? number(*answer, "node"sv) : Optional<double> {};
@@ -2576,14 +2605,14 @@ void EmacsWebView::element_request_timed_out(u64 id)
             ? wire_formatted("the click was made, but the page still loads after {} ms", milliseconds)
             : wire_formatted("the dialog was closed, but the page still loads after {} ms", milliseconds);
     } else if (!element.obstacle.is_empty()) {
-        error = wire_formatted("{}, after {} ms", element_error(element.selector, element.text, element.obstacle), milliseconds);
+        error = wire_formatted("{}, after {} ms", element_error(element, element.obstacle), milliseconds);
     } else {
         error = wire_formatted("the page gave no answer within {} ms", milliseconds);
     }
     finish_element_request(id, move(error));
 }
 
-void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Optional<u16> status)
+void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Optional<u16> status, Optional<JsonObject> answer)
 {
     auto element = m_element_requests.take(id);
     if (!element.has_value())
@@ -2594,7 +2623,7 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Option
         send_error(*error, move(element->request));
         return;
     }
-    auto done = message("done"sv);
+    auto done = answer.has_value() ? answer.release_value() : message("done"sv);
     done.set("request"sv, move(element->request));
     if (status.has_value())
         done.set("status"sv, *status);

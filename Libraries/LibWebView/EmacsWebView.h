@@ -147,8 +147,13 @@ private:
     struct ElementRequest {
         JsonValue request;
         String type;
-        String selector;
+        // What names the element: a selector or a ref. A request_snapshot may have neither.
+        Optional<String> selector;
+        Optional<u64> ref;
         String text;
+        // The part of the outline that a request_snapshot asks for.
+        u64 offset { 0 };
+        u64 limit { 0 };
         Optional<ByteString> path;
         AK::Duration time;
         RefPtr<Core::Timer> timeout;
@@ -284,11 +289,13 @@ private:
     void handle_element_request(StringView type, JsonObject const&);
     u64 add_element_request(JsonValue request, StringView type, EmacsProtocol::ElementRequest, Optional<ByteString> path);
     void ask_about_element(u64 id);
+    static String element_error(ElementRequest const&, StringView obstacle);
     bool load_is_under_way(Optional<u64> loads_before = {}) const;
     Optional<u64> dialog_that_holds_the_page_up() const;
     void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
     void element_request_timed_out(u64 id);
-    void finish_element_request(u64 id, Optional<String> error, Optional<u16> status = {});
+    // Sends the error, or else the answer, which is a done when none is given. A status goes into the answer.
+    void finish_element_request(u64 id, Optional<String> error, Optional<u16> status = {}, Optional<JsonObject> answer = {});
     void fail_element_requests(StringView text);
     // Clicks the primary button at the point in the viewport, once the guards of the click know its events.
     void click_guarded(Gfx::IntPoint, Function<void(Vector<u64> event_ids)> const& guard);
@@ -420,6 +427,9 @@ private:
     WebContentPage const* m_page_of_requests { nullptr };
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
+    // The least ref that no snapshot of the view has given an element: a page gives none below it, so that the refs of
+    // the pages that the view has shown are all different.
+    u64 m_next_ref { 1 };
     // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
     // or none when the page had reported it, with what the page has reported since, and the load after it. The
     // dialog_closed of a control connection that answers the dialog goes on waiting for it.

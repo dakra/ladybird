@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/JsonObject.h>
+#include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeList.h>
@@ -74,29 +76,132 @@ static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String c
     return answer("done"sv);
 }
 
-JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Utf16String const& text)
+// The refs that the outlines of a page gave the elements of its top-level document.
+struct Refs {
+    // The document whose elements have them.
+    i64 document { 0 };
+    HashMap<i64, u64> of_elements;
+    HashMap<u64, i64> elements;
+    // The least ref that the page has yet to give.
+    u64 next { 1 };
+    // With this many, the refs of the elements that are gone are dropped.
+    size_t sweep_at { refs_before_first_sweep };
+
+    static constexpr size_t refs_before_first_sweep = 100'000;
+};
+
+static HashMap<Web::PageId, Refs>& refs_of_pages()
 {
-    // A script that waits, in a dialog of this page or another of the process or for a synchronous request, does not
-    // have the page change under it.
+    static NeverDestroyed<HashMap<Web::PageId, Refs>> refs;
+    return *refs;
+}
+
+// NB: The refs of a document that the page no longer shows name nothing.
+static Refs& refs_of(Web::Page& page, Web::DOM::Document const& document)
+{
+    auto& refs = refs_of_pages().ensure(page.client().id());
+    if (auto id = document.unique_id().value(); refs.document != id) {
+        refs.document = id;
+        refs.of_elements.clear();
+        refs.elements.clear();
+        refs.sweep_at = Refs::refs_before_first_sweep;
+    }
+    return refs;
+}
+
+static GC::Ptr<Web::DOM::Element> element_with_id(Web::DOM::Document const& document, i64 id)
+{
+    auto* element = as_if<Web::DOM::Element>(Web::DOM::Node::from_unique_id(Web::UniqueNodeID { id }));
+    if (!element || !element->is_connected() || &element->document() != &document)
+        return nullptr;
+    return element;
+}
+
+GC::Ptr<Web::DOM::Document> document_of(Web::Page& page, StringView& obstacle)
+{
+    // A script that waits does not have the page change under it.
     if (page.has_pending_dialog())
-        return answer("dialog"sv);
-    if (Web::HTML::main_thread_event_loop().execution_paused())
-        return answer("paused"sv);
-    auto document = page.has_local_traversable() ? page.local_traversable()->active_document() : nullptr;
+        obstacle = "dialog"sv;
+    else if (Web::HTML::main_thread_event_loop().execution_paused())
+        obstacle = "paused"sv;
+    else if (auto document = page.has_local_traversable() ? page.local_traversable()->active_document() : nullptr)
+        return document;
+    else
+        obstacle = "missing"sv;
+    return nullptr;
+}
+
+Found find(Web::Page& page, Utf16String const& selector, Optional<u64> ref)
+{
+    StringView obstacle;
+    auto document = document_of(page, obstacle);
     if (!document)
-        return answer("missing"sv);
+        return { nullptr, obstacle };
+
+    if (ref.has_value()) {
+        auto id = refs_of(page, *document).elements.get(*ref);
+        auto element = id.has_value() ? element_with_id(*document, *id) : nullptr;
+        if (!element)
+            return { nullptr, "stale"sv };
+        if (!shows(*element))
+            return { nullptr, "hidden"sv };
+        return { element };
+    }
+
     auto matches = document->query_selector_all(selector);
     if (matches.is_error())
-        return answer("bad_selector"sv);
-
-    GC::Ptr<Web::DOM::Element> element;
-    for (u32 index = 0; !element && index < matches.value()->length(); ++index) {
+        return { nullptr, "bad_selector"sv };
+    for (u32 index = 0; index < matches.value()->length(); ++index) {
         auto* match = as_if<Web::DOM::Element>(const_cast<Web::DOM::Node&>(*matches.value()->item(index)));
         if (match && shows(*match))
-            element = match;
+            return { match };
     }
-    if (!element)
-        return answer(matches.value()->length() == 0 ? "missing"sv : "hidden"sv);
+    return { nullptr, matches.value()->length() == 0 ? "missing"sv : "hidden"sv };
+}
+
+u64 next_ref(Web::Page& page, u64 first_new_ref)
+{
+    auto& refs = refs_of_pages().ensure(page.client().id());
+    refs.next = max(refs.next, first_new_ref);
+    return refs.next;
+}
+
+u64 ref_of(Web::Page& page, Web::DOM::Element const& element, u64 first_new_ref)
+{
+    auto const& document = element.document();
+    auto& refs = refs_of(page, document);
+    auto id = element.unique_id().value();
+    if (auto ref = refs.of_elements.get(id); ref.has_value())
+        return *ref;
+
+    if (refs.of_elements.size() >= refs.sweep_at) {
+        refs.of_elements.remove_all_matching([&](auto other, auto ref) {
+            if (element_with_id(document, other))
+                return false;
+            refs.elements.remove(ref);
+            return true;
+        });
+        refs.sweep_at = max(Refs::refs_before_first_sweep, refs.of_elements.size() * 2);
+    }
+
+    refs.next = max(refs.next, first_new_ref);
+    auto ref = refs.next++;
+    refs.of_elements.set(id, ref);
+    refs.elements.set(ref, id);
+    return ref;
+}
+
+void forget(Web::PageId page_id)
+{
+    refs_of_pages().remove(page_id);
+}
+
+JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text)
+{
+    auto found = find(page, selector, ref);
+    if (!found.element)
+        return answer(found.obstacle);
+    auto element = found.element;
 
     if (action == "wait_for"sv)
         return answer("done"sv);

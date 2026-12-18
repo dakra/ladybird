@@ -90,11 +90,25 @@ WEBVIEW_API ErrorOr<Eval> eval_from(JsonObject const&);
 // that is not part of a pair.
 WEBVIEW_API ErrorOr<JsonValue> eval_value_from_json(StringView);
 
-// What a click, fill or wait_for message, or a screenshot of an element, asks for. A wait_for_load has no selector.
+// A snapshot has this many bytes of the outline of a page unless the message asks for another number, and never more
+// than the maximum.
+constexpr u64 default_snapshot_bytes = 16'000;
+constexpr u64 maximum_snapshot_bytes = 16 * MiB;
+
+// The number of a ref that a snapshot gave an element, as "e12".
+WEBVIEW_API Optional<u64> ref_from(StringView);
+
+// What a click, fill, wait_for or request_snapshot message, or a screenshot of an element, asks for. The element is
+// the one that the selector finds or that the ref names; a wait_for_load and a dialog_closed have neither, and a
+// request_snapshot may have neither.
 struct ElementRequest {
-    String selector;
-    String text;
-    AK::Duration timeout;
+    Optional<String> selector {};
+    Optional<u64> ref {};
+    String text {};
+    // The part of the outline that a request_snapshot asks for.
+    u64 offset { 0 };
+    u64 limit { default_snapshot_bytes };
+    AK::Duration timeout {};
 };
 
 WEBVIEW_API ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const&);

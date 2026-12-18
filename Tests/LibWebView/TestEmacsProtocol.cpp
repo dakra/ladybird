@@ -789,6 +789,7 @@ TEST_CASE(element_requests_have_a_selector_and_a_timeout)
 {
     auto click = MUST(element_request_of("click"sv, R"({"selector":"a.next","text":"ignored"})"sv));
     EXPECT_EQ(click.selector, "a.next"_string);
+    EXPECT(!click.ref.has_value());
     EXPECT(click.text.is_empty());
     EXPECT_EQ(click.timeout.to_milliseconds(), default_eval_timeout_in_milliseconds);
 
@@ -807,6 +808,56 @@ TEST_CASE(element_requests_have_a_selector_and_a_timeout)
     EXPECT(element_request_of("fill"sv, R"({"selector":"#q"})"sv).is_error());
     EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":null})"sv).is_error());
     EXPECT(element_request_of("click"sv, R"({"selector":"a","timeout":"soon"})"sv).is_error());
+}
+
+TEST_CASE(element_requests_have_a_ref_in_place_of_a_selector)
+{
+    EXPECT_EQ(ref_from("e1"sv), 1u);
+    EXPECT_EQ(ref_from("e0"sv), 0u);
+    EXPECT_EQ(ref_from("e007"sv), 7u);
+    EXPECT_EQ(ref_from("e18446744073709551615"sv), 18446744073709551615ull);
+    for (auto ref : { ""sv, "e"sv, "12"sv, "E12"sv, "e-1"sv, "e+1"sv, "e1.5"sv, "e 1"sv, "e1 "sv, "e\xd9\xa1"sv, "e18446744073709551616"sv })
+        EXPECT(!ref_from(ref).has_value());
+
+    auto fill = MUST(element_request_of("fill"sv, R"({"ref":"e12","text":"x"})"sv));
+    EXPECT_EQ(fill.ref, 12u);
+    EXPECT(!fill.selector.has_value());
+    EXPECT_EQ(fill.text, "x"_string);
+    EXPECT_EQ(MUST(element_request_of("screenshot"sv, R"({"kind":"element","ref":"e3"})"sv)).ref, 3u);
+
+    EXPECT(element_request_of("click"sv, R"({"ref":"e1","selector":"a"})"sv).is_error());
+    EXPECT(element_request_of("click"sv, R"({"ref":"e1","selector":null})"sv).is_error());
+    EXPECT(element_request_of("click"sv, R"({"ref":12})"sv).is_error());
+    EXPECT(element_request_of("click"sv, R"({"ref":"12"})"sv).is_error());
+    EXPECT(element_request_of("wait_for"sv, R"({"ref":null})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"ref":"e1"})"sv).is_error());
+}
+
+TEST_CASE(snapshot_requests_have_a_part_of_the_outline)
+{
+    auto whole = MUST(element_request_of("request_snapshot"sv, "{}"sv));
+    EXPECT(!whole.selector.has_value());
+    EXPECT(!whole.ref.has_value());
+    EXPECT_EQ(whole.offset, 0u);
+    EXPECT_EQ(whole.limit, default_snapshot_bytes);
+    EXPECT_EQ(whole.timeout.to_milliseconds(), default_eval_timeout_in_milliseconds);
+
+    auto part = MUST(element_request_of("request_snapshot"sv, R"({"selector":"main","offset":16000,"limit":500,"timeout":250})"sv));
+    EXPECT_EQ(part.selector, "main"_string);
+    EXPECT_EQ(part.offset, 16000u);
+    EXPECT_EQ(part.limit, 500u);
+    EXPECT_EQ(part.timeout.to_milliseconds(), 250);
+    EXPECT_EQ(MUST(element_request_of("request_snapshot"sv, R"({"ref":"e7","limit":18446744073709551615})"sv)).limit, maximum_snapshot_bytes);
+    EXPECT_EQ(MUST(element_request_of("request_snapshot"sv, R"({"ref":"e7"})"sv)).ref, 7u);
+    // A whole number is one however it is written.
+    auto written = MUST(element_request_of("request_snapshot"sv, R"({"offset":1e3,"limit":2.0})"sv));
+    EXPECT_EQ(written.offset, 1000u);
+    EXPECT_EQ(written.limit, 2u);
+
+    for (auto message : { R"({"selector":7})"sv, R"({"selector":null})"sv, R"({"selector":"a","ref":"e1"})"sv, R"({"ref":"one"})"sv,
+             R"({"limit":0})"sv, R"({"limit":-1})"sv, R"({"limit":1.5})"sv, R"({"limit":"9"})"sv, R"({"offset":-1})"sv,
+             R"({"offset":0.5})"sv, R"({"offset":null})"sv, R"({"offset":18446744073709551616})"sv, R"({"timeout":"soon"})"sv })
+        EXPECT(element_request_of("request_snapshot"sv, message).is_error());
 }
 
 TEST_CASE(evals_with_args_call_the_source)

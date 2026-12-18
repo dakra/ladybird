@@ -1,0 +1,430 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/CharacterTypes.h>
+#include <AK/HashMap.h>
+#include <AK/HashTable.h>
+#include <AK/JsonObject.h>
+#include <AK/StringBuilder.h>
+#include <AK/Utf8View.h>
+#include <AK/Vector.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Element.h>
+#include <LibWeb/HTML/AttributeNames.h>
+#include <LibWeb/HTML/HTMLBRElement.h>
+#include <LibWeb/HTML/HTMLInputElement.h>
+#include <LibWeb/HTML/HTMLTextAreaElement.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
+#include <WebContent/PageElements.h>
+#include <WebContent/PageOutline.h>
+
+namespace WebContent::PageOutline {
+
+using NodeData = WebView::AccessibilityNodeData;
+
+// What is in an element: another element, a piece of text, or the end of a line of text.
+struct Item {
+    enum class Kind : u8 {
+        Element,
+        Text,
+        LineEnd,
+    };
+    Kind kind { Kind::LineEnd };
+    // Where the node is among the nodes of the tree.
+    size_t node { 0 };
+};
+
+// What the outline makes of a node of the tree.
+struct Entry {
+    // What the element has in it, which is listed below its line, or in its place when it has no line.
+    Vector<Item> items;
+    bool has_a_line { false };
+    // An element without a line whose items are listed in its place.
+    bool is_passed_over { false };
+};
+
+// A line of the outline that is below the line of an element.
+struct Child {
+    Optional<size_t> element;
+    String text;
+};
+
+static bool is_text(NodeData const& node)
+{
+    return node.role == "text leaf"sv;
+}
+
+static Web::DOM::Element* element_of(NodeData const& node)
+{
+    return as_if<Web::DOM::Element>(Web::DOM::Node::from_unique_id(Web::UniqueNodeID { node.id }));
+}
+
+// Whether a generic element is one that a user acts on.
+static bool takes_input(NodeData const& node)
+{
+    if (node.is_editable || node.is_selected || node.checked_state != NodeData::CheckedState::NotApplicable
+        || node.expanded_state != NodeData::ExpandedState::NotApplicable || node.pressed_state != NodeData::PressedState::NotApplicable)
+        return true;
+    auto const* element = element_of(node);
+    return element && (element->is_focusable() || element->has_attribute(Web::HTML::AttributeNames::onclick));
+}
+
+// An element that is there for what is in it.
+static bool only_holds_others(NodeData const& node)
+{
+    return first_is_one_of(node.role, "paragraph"sv, "list"sv, "listitem"sv, "rowgroup"sv, "row"sv, "cell"sv, "gridcell"sv, "term"sv, "definition"sv);
+}
+
+// An element whose name is what is in it.
+static bool is_part_of_a_table(NodeData const& node)
+{
+    return first_is_one_of(node.role, "row"sv, "cell"sv, "gridcell"sv, "columnheader"sv, "rowheader"sv);
+}
+
+// Whether what is in the element is in the line of text that the element is in.
+static bool is_in_a_line_of_text(NodeData const& node)
+{
+    return node.display == "contents"sv || node.display.view().starts_with(u"inline"sv);
+}
+
+// Text as the outline has it in quotes: a run of whitespace and control characters is one space, there is none at
+// either end, and a surrogate without its pair is U+FFFD. So nothing in it ends a line.
+static String normalized(StringView text)
+{
+    StringBuilder builder;
+    auto has_space_before = false;
+    for (auto code_point : Utf8View { text }) {
+        if (code_point == ' ' || is_unicode_control(code_point) || code_point == 0xa0 || code_point == 0x2028 || code_point == 0x2029) {
+            has_space_before = !builder.is_empty();
+            continue;
+        }
+        if (has_space_before)
+            builder.append(' ');
+        has_space_before = false;
+        builder.append_code_point(is_unicode_surrogate(code_point) ? 0xfffd : code_point);
+    }
+    return MUST(builder.to_string());
+}
+
+// Whether the name of a tag can be the first word of a line: a page chooses the names of its tags, and the parser
+// lets them have a quote, a control character and the word that begins a line of text.
+static bool is_a_word_for_an_element(Utf16View const& tag)
+{
+    if (tag.is_empty() || tag == u"text"sv)
+        return false;
+    for (size_t index = 0; index < tag.length_in_code_units(); ++index) {
+        auto unit = tag.code_unit_at(index);
+        if (!is_ascii_lower_alpha(unit) && !is_ascii_digit(unit) && unit != '-')
+            return false;
+    }
+    return true;
+}
+
+static String without_spaces(StringView text)
+{
+    StringBuilder builder;
+    for (auto byte : text.bytes()) {
+        if (byte != ' ')
+            builder.append(static_cast<char>(byte));
+    }
+    return MUST(builder.to_string());
+}
+
+static void append_quoted(StringBuilder& builder, StringView text)
+{
+    builder.append('"');
+    for (auto byte : text.bytes()) {
+        if (byte == '"' || byte == '\\')
+            builder.append('\\');
+        builder.append(static_cast<char>(byte));
+    }
+    builder.append('"');
+}
+
+// Adds a node to what the element above it has in it.
+static void append_item(Vector<Item>& items, Vector<Entry>& entries, ReadonlySpan<NodeData> nodes, size_t place)
+{
+    auto const& node = nodes[place];
+    auto& entry = entries[place];
+    if (entry.has_a_line) {
+        items.append({ Item::Kind::Element, place });
+        return;
+    }
+    // NB: The tree has no node for a line break.
+    auto const* dom_node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID { node.id });
+    if (dom_node && is<Web::HTML::HTMLBRElement>(dom_node->previous_sibling()))
+        items.append({});
+    if (is_text(node)) {
+        items.append({ Item::Kind::Text, place });
+        return;
+    }
+    auto ends_lines = !entry.is_passed_over || !is_in_a_line_of_text(node);
+    if (ends_lines)
+        items.append({});
+    if (entry.is_passed_over)
+        items.extend(move(entry.items));
+    if (ends_lines)
+        items.append({});
+}
+
+// The lines below an element: its elements, and its text, of which the pieces of one line are one piece.
+static Vector<Child> children_from(Vector<Item> const& items, ReadonlySpan<NodeData> nodes)
+{
+    Vector<Child> children;
+    StringBuilder line;
+    auto end_line = [&] {
+        if (auto text = normalized(line.string_view()); !text.is_empty())
+            children.append({ {}, move(text) });
+        line.clear();
+    };
+    for (auto const& item : items) {
+        if (item.kind == Item::Kind::Text) {
+            line.append(nodes[item.node].name);
+            continue;
+        }
+        end_line();
+        if (item.kind == Item::Kind::Element)
+            children.append({ item.node, {} });
+    }
+    end_line();
+    return children;
+}
+
+// Where a link leads, without what the URL has in common with that of the document.
+static StringView url_from_document(StringView url, StringView document_url, StringView origin)
+{
+    if (url.starts_with(document_url) && url.substring_view(document_url.length()).starts_with('#'))
+        return url.substring_view(document_url.length());
+    if (!origin.is_empty() && url.starts_with(origin) && url.substring_view(origin.length()).starts_with('/'))
+        return url.substring_view(origin.length());
+    return url;
+}
+
+static void append_states(StringBuilder& builder, NodeData const& node)
+{
+    auto is_mixed = node.checked_state == NodeData::CheckedState::Mixed || node.pressed_state == NodeData::PressedState::Mixed;
+    auto append_if = [&](bool holds, StringView state) {
+        if (holds) {
+            builder.append(' ');
+            builder.append(state);
+        }
+    };
+    append_if(node.checked_state == NodeData::CheckedState::Checked, "checked"sv);
+    append_if(is_mixed, "mixed"sv);
+    append_if(node.pressed_state == NodeData::PressedState::Pressed, "pressed"sv);
+    append_if(node.expanded_state == NodeData::ExpandedState::Expanded, "expanded"sv);
+    append_if(node.expanded_state == NodeData::ExpandedState::Collapsed, "collapsed"sv);
+    append_if(node.is_selected, "selected"sv);
+    append_if(node.is_focused, "focused"sv);
+    append_if(node.is_disabled, "disabled"sv);
+    append_if(node.is_editable, "editable"sv);
+    append_if(node.is_read_only, "readonly"sv);
+    append_if(node.is_required, "required"sv);
+    append_if(node.is_invalid, "invalid"sv);
+}
+
+JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Optional<u64> ref, u64 first_new_ref, u64 offset, u64 limit)
+{
+    auto answer = [](StringView status) {
+        JsonObject answer;
+        answer.set("status"sv, status);
+        return answer;
+    };
+
+    StringView obstacle;
+    auto document = PageElements::document_of(page, obstacle);
+    if (!document)
+        return answer(obstacle);
+    GC::Ptr<Web::DOM::Element> root;
+    if (selector.has_value() || ref.has_value()) {
+        auto found = PageElements::find(page, selector.value_or({}), ref);
+        if (!found.element)
+            return answer(found.obstacle);
+        root = found.element;
+    }
+
+    document->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
+    auto nodes = document->build_accessibility_node_data();
+    HashMap<i64, size_t> places;
+    for (size_t place = 0; place < nodes.size(); ++place)
+        places.set(nodes[place].id, place);
+
+    // The nodes that the outline begins with: the tree's, or the element's. Where the tree passes over the element,
+    // they are those of what is in the element.
+    Vector<size_t> tops;
+    if (!root) {
+        tops.append(0);
+    } else if (auto place = places.get(root->unique_id().value()); place.has_value()) {
+        tops.append(*place);
+    } else {
+        Vector<bool> is_in_root;
+        is_in_root.resize(nodes.size());
+        for (size_t place = 0; place < nodes.size(); ++place) {
+            auto const* node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID { nodes[place].id });
+            is_in_root[place] = node && root->is_shadow_including_inclusive_ancestor_of(*node);
+            auto above = places.get(nodes[place].parent_id);
+            if (is_in_root[place] && !(above.has_value() && is_in_root[*above]))
+                tops.append(place);
+        }
+    }
+    HashTable<size_t> top_places;
+    for (auto top : tops)
+        top_places.set(top);
+
+    // NB: A node comes before what is in it, and a tree can be too deep to follow it down by recursion.
+    Vector<Entry> entries;
+    entries.resize(nodes.size());
+    for (auto place = nodes.size(); place-- > 0;) {
+        auto const& node = nodes[place];
+        if (is_text(node))
+            continue;
+        auto& entry = entries[place];
+        for (auto id : node.child_ids) {
+            if (auto below = places.get(id); below.has_value() && *below > place && !top_places.contains(*below))
+                append_item(entry.items, entries, nodes, *below);
+        }
+        entry.is_passed_over = node.role == "document"sv || (node.role == "generic"sv && node.name.is_empty() && !takes_input(node));
+        auto has_something = !node.name.is_empty() || any_of(entry.items, [&](auto const& item) {
+            return item.kind == Item::Kind::Element || (item.kind == Item::Kind::Text && !normalized(nodes[item.node].name).is_empty());
+        });
+        entry.has_a_line = !entry.is_passed_over && (has_something || !only_holds_others(node));
+    }
+    Vector<Item> top_items;
+    for (auto top : tops)
+        append_item(top_items, entries, nodes, top);
+
+    auto document_url = document->url().serialize(URL::ExcludeFragment::Yes);
+    auto origin = document->origin().is_opaque() ? String {} : document->origin().serialize();
+
+    struct Line {
+        Child child;
+        size_t depth { 0 };
+    };
+    // The lines to come, the next one last.
+    Vector<Line> lines;
+    auto add_lines = [&](Vector<Child> children, size_t depth) {
+        for (auto place = children.size(); place-- > 0;)
+            lines.append({ move(children[place]), depth });
+    };
+    add_lines(children_from(top_items, nodes), 0);
+
+    StringBuilder builder;
+    while (!lines.is_empty()) {
+        auto line = lines.take_last();
+        if (!builder.is_empty())
+            builder.append('\n');
+        builder.append_repeated(' ', line.depth * 2);
+        if (!line.child.element.has_value()) {
+            builder.append("text "sv);
+            append_quoted(builder, line.child.text);
+            continue;
+        }
+
+        auto const& node = nodes[*line.child.element];
+        auto* element = element_of(node);
+        auto children = children_from(entries[*line.child.element].items, nodes);
+        auto has_elements = any_of(children, [](auto const& child) { return child.element.has_value(); });
+
+        auto name = normalized(node.name);
+        if (has_elements && is_part_of_a_table(node))
+            name = {};
+        auto name_is_the_text = name.is_empty() && !has_elements && !children.is_empty();
+        if (name_is_the_text) {
+            StringBuilder text;
+            for (auto const& child : children) {
+                if (!text.is_empty())
+                    text.append(' ');
+                text.append(child.text);
+            }
+            name = MUST(text.to_string());
+        }
+        if (name.is_empty() && element && (is<Web::HTML::HTMLInputElement>(*element) || is<Web::HTML::HTMLTextAreaElement>(*element))) {
+            if (auto placeholder = element->get_attribute(Web::HTML::AttributeNames::placeholder); placeholder.has_value()) {
+                auto text = placeholder->to_utf8();
+                name = normalized(text);
+            }
+        }
+
+        if (!node.role.is_empty())
+            builder.append(node.role.view());
+        else if (auto const* input = as_if<Web::HTML::HTMLInputElement>(element))
+            builder.append(input->type().view());
+        else if (element && is_a_word_for_an_element(element->lowercased_local_name().view()))
+            builder.append(element->lowercased_local_name().view());
+        else
+            builder.append("element"sv);
+        if (!name.is_empty()) {
+            builder.append(' ');
+            append_quoted(builder, name);
+        }
+        if (element)
+            builder.appendff(" ref=e{}", PageElements::ref_of(page, *element, first_new_ref));
+        if (auto level = node.heading_level > 0 ? node.heading_level : node.hierarchical_level; level > 0)
+            builder.appendff(" level={}", level);
+        if (!node.details->url.is_empty()) {
+            // NB: A URL that cannot be parsed is the attribute as the page wrote it.
+            auto url = normalized(url_from_document(node.details->url, document_url, origin));
+            builder.append(" url="sv);
+            append_quoted(builder, url);
+        }
+        if (!node.details->value.is_empty()) {
+            auto value = normalized(node.details->value);
+            builder.append(" value="sv);
+            append_quoted(builder, value);
+        } else if (node.details->value_numeric.has_value()) {
+            builder.appendff(" value={}", *node.details->value_numeric);
+        }
+        append_states(builder, node);
+
+        // NB: The text of an element is in its line where its name or its value has it.
+        auto has_value = !node.details->value.is_empty();
+        auto name_without_spaces = without_spaces(name);
+        children.remove_all_matching([&](auto const& child) {
+            if (child.element.has_value())
+                return false;
+            auto text = without_spaces(child.text);
+            return name_is_the_text || has_value || name_without_spaces.contains(text);
+        });
+        add_lines(move(children), line.depth + 1);
+    }
+
+    auto text = builder.string_view();
+    auto total = text.length();
+    auto is_in_a_code_point = [&](size_t at) { return at < total && (static_cast<u8>(text[at]) & 0xc0) == 0x80; };
+    auto begin = static_cast<size_t>(min<u64>(offset, total));
+    while (is_in_a_code_point(begin))
+        ++begin;
+    auto end = total - begin <= limit ? total : begin + static_cast<size_t>(limit);
+    Optional<size_t> next;
+    if (end < total) {
+        // The text ends with a whole line, unless one line alone is longer.
+        if (auto line_end = text.substring_view(begin, end - begin + 1).find_last('\n'); line_end.has_value()) {
+            end = begin + *line_end;
+            next = end + 1;
+        } else {
+            while (end > begin && is_in_a_code_point(end))
+                --end;
+            // NB: A limit below the length of a code point gives that code point all the same.
+            if (end == begin) {
+                ++end;
+                while (is_in_a_code_point(end))
+                    ++end;
+            }
+            next = end;
+        }
+    }
+
+    auto outline = answer("outline"sv);
+    outline.set("text"sv, MUST(String::from_utf8(text.substring_view(begin, end - begin))));
+    outline.set("total"sv, static_cast<u64>(total));
+    if (next.has_value())
+        outline.set("next"sv, static_cast<u64>(*next));
+    outline.set("next_ref"sv, PageElements::next_ref(page, first_new_ref));
+    return outline;
+}
+
+}
