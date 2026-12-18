@@ -154,10 +154,10 @@ static void for_each_flat_tree_child(Web::DOM::Node& node, Callback callback)
     });
 }
 
-// The nodes of the tree of a document, with a node for each element beside the tree that the outline lists. Such a
-// node is in the node of what its element is in, where the element is among what that has in it, and has in it the
-// nodes of what is in the element. A node comes before what is in it.
-static Vector<NodeData> nodes_of(Web::DOM::Document& document)
+// The nodes of the tree of a document, with a node for each element beside the tree that the outline lists, and for
+// the element that the outline is of. Such a node is in the node of what its element is in, where the element is among
+// what that has in it, and has in it the nodes of what is in the element. A node comes before what is in it.
+static Vector<NodeData> nodes_of(Web::DOM::Document& document, GC::Ptr<Web::DOM::Element> root = nullptr)
 {
     document.update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
     auto nodes = document.build_accessibility_node_data();
@@ -204,7 +204,7 @@ static Vector<NodeData> nodes_of(Web::DOM::Document& document)
                 document.update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
             if ((!element->has_layout_box() && !element->has_display_contents()) || element->get_attribute(Web::ARIA::AttributeNames::aria_hidden) == u"true"sv)
                 continue;
-            if (is_listed_beside_the_tree(*element)) {
+            if (is_listed_beside_the_tree(*element) || element == root.ptr()) {
                 places_of_added.set(id, elements_to_add.size());
                 added_in.ensure(above).append(elements_to_add.size());
                 tree_node_above.set(id, tree_node_above.get(above).value_or(above));
@@ -475,7 +475,7 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
             return answer(obstacle);
     }
 
-    auto nodes = nodes_of(*document);
+    auto nodes = nodes_of(*document, root);
     // A link of the page's own document is told without what its URL has in common with the document's.
     auto is_document_of_page = page.has_local_traversable() && page.local_traversable()->active_document().ptr() == document.ptr();
     auto nodes_of_page = is_document_of_page ? nodes.size() : 0;
@@ -510,13 +510,16 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
     for (size_t place = 0; place < nodes.size(); ++place)
         places.set(nodes[place].id, place);
 
-    // The nodes that the outline begins with: the tree's, or the element's. Where the tree passes over the element,
-    // they are those of what is in the element.
+    // The nodes that the outline begins with: the tree's, or the element's. Where the element has no node, as one that
+    // the tree hides, they are those of what is in the element.
     Vector<size_t> tops;
+    // The element that the outline is of has a line, also where the outline of the page passes over it.
+    Optional<size_t> place_of_root;
     if (!root) {
         tops.append(0);
     } else if (auto place = places.get(root->unique_id().value()); place.has_value()) {
         tops.append(*place);
+        place_of_root = *place;
     } else {
         Vector<bool> is_in_root;
         is_in_root.resize(nodes.size());
@@ -545,11 +548,12 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
                 append_item(entry.items, entries, nodes, *below);
         }
         auto is_frame = frames.contains(place);
-        entry.is_passed_over = !is_frame && (node.role == "document"sv || (node.role == "generic"sv && node.name.is_empty() && !takes_input(node)));
+        auto is_root = place_of_root.has_value() && *place_of_root == place;
+        entry.is_passed_over = !is_frame && !is_root && (node.role == "document"sv || (node.role == "generic"sv && node.name.is_empty() && !takes_input(node)));
         auto has_something = !node.name.is_empty() || any_of(entry.items, [&](auto const& item) {
             return item.kind == Item::Kind::Element || (item.kind == Item::Kind::Text && !normalized(nodes[item.node].name).is_empty());
         });
-        entry.has_a_line = !entry.is_passed_over && (is_frame || has_something || !only_holds_others(node));
+        entry.has_a_line = !entry.is_passed_over && (is_frame || is_root || has_something || !only_holds_others(node));
     }
     Vector<Item> top_items;
     for (auto top : tops)
