@@ -469,6 +469,9 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         m_hint_activations.clear();
         m_hint_clicks.clear();
         m_held_up_wait.clear();
+        // NB: The load of this document is waited for in place of what the one before it asked the network for.
+        for (auto& [id, element] : m_element_requests)
+            element.requests_before = {};
         fail_pending_requests("the page went to another document"sv);
         // A page that goes on to show the next document still takes the screenshot.
         if (m_pending_screenshot.has_value() && m_pending_screenshot->page != &page())
@@ -1541,7 +1544,9 @@ void EmacsWebView::handle_history(JsonObject const& object)
     auto id = add_element_request(move(request), "history"sv, wait.release_value(), {});
     auto& element = m_element_requests.find(id)->value;
     element.loads_before = m_loads_begun;
+    element.requests_before = m_network_request_count;
     element.awaits_load = true;
+    element.settles_again = true;
     traverse_the_history_by_delta(delta);
     ask_about_element(id);
 }
@@ -1996,7 +2001,8 @@ void EmacsWebView::did_end_network_request(u64 request_id, u64 size, Optional<Re
         request.duration = (MonotonicTime::now() - request.began).to_milliseconds();
         request.error = error.map([](auto error) { return MUST(String::from_utf8(Requests::network_error_to_string(error))); });
     });
-    m_network_requests_under_way.remove(request_id);
+    if (m_network_requests_under_way.remove(request_id))
+        m_network_request_ended = MonotonicTime::now();
 }
 
 // A body is text when it is UTF-8, of which a body that is not whole may lack the end of a character.
@@ -2688,8 +2694,10 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
         if (element.asked.ptr() != &page)
             return;
         // The page has had the click. A load that began meanwhile is waited for.
+        // NB: A request that a script of the page made with the click can be told a task later.
         element.click = 0;
         element.awaits_load = true;
+        element.settles_again = true;
         ask_about_element(*element_id);
         return;
     }
@@ -2801,6 +2809,31 @@ bool EmacsWebView::load_is_under_way(Optional<u64> loads_before) const
     return is_loading() && loads_before != m_loads_begun;
 }
 
+// How long the answer to a click or other input waits for what the page does once it has handled it, and how long
+// the page has for what it does with the last answer of the network, as to show it at the next frame.
+static constexpr auto request_wait_limit = AK::Duration::from_seconds(3);
+static constexpr auto request_settle_time = AK::Duration::from_milliseconds(100);
+
+// Whether a document that has handled the input is at what that made it ask of the network, as a script that fetches
+// the next page and shows it without a load.
+bool EmacsWebView::awaits_requests(ElementRequest& element)
+{
+    if (m_network_request_count == *element.requests_before)
+        return false;
+    auto is_under_way = any_of(m_network_requests_under_way, [&](auto const& request) { return request.value > *element.requests_before; });
+    if (!is_under_way && MonotonicTime::now() - m_network_request_ended >= request_settle_time)
+        return false;
+    if (MonotonicTime::now() - *element.input_over_at < request_wait_limit) {
+        element.settles_again = true;
+        return true;
+    }
+    // NB: A request that the page gives up has no end, and one can go on for as long as the page is shown.
+    element.requests_before = {};
+    element.settles_again = false;
+    element.is_unsettled = true;
+    return false;
+}
+
 // Whether what the page does now can come of the message: its click or other input was sent, or it answered a dialog.
 static bool has_acted_on_the_page(auto const& element)
 {
@@ -2878,7 +2911,18 @@ void EmacsWebView::ask_about_element(u64 id)
         auto waits_for_input = element.click != 0 || element.input != 0 || element.awaits_tasks;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
         auto waits_for_download = download_under_way(element).has_value();
-        if (!waits_for_input && !waits_for_load && !waits_for_download) {
+        // A document that stays is waited for until it has what it asked the network for, and then runs its tasks
+        // once more, with which it can ask for more or begin a load.
+        auto page_stays = !waits_for_input && !waits_for_load && element.requests_before.has_value();
+        if (page_stays && !element.input_over_at.has_value())
+            element.input_over_at = MonotonicTime::now();
+        auto waits_for_requests = page_stays && awaits_requests(element);
+        if (page_stays && !waits_for_requests && exchange(element.settles_again, false)) {
+            element.awaits_tasks = true;
+            ask_about_element(id);
+            return;
+        }
+        if (!waits_for_input && !waits_for_load && !waits_for_download && !waits_for_requests) {
             // The answer says how the page that the view shows was loaded.
             if (auto error = load_error(); error.has_value() && (is_wait_for_load || element.waited_for_load)) {
                 if (is_wait_for_load)
@@ -2891,7 +2935,7 @@ void EmacsWebView::ask_about_element(u64 id)
             return;
         }
         // NB: A dialog holds no download up.
-        if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value() && (waits_for_input || waits_for_load)) {
+        if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value() && (waits_for_input || waits_for_load || waits_for_requests)) {
             if (is_wait_for_load) {
                 auto is_for_control_connection = EmacsServer::control_connection_of(element.request).has_value();
                 finish_element_request(id, is_for_control_connection ? MUST(String::from_utf8(dialog_in_the_way)) : "a dialog holds the page up"_string);
@@ -2899,7 +2943,7 @@ void EmacsWebView::ask_about_element(u64 id)
             }
             // NB: Of two clicks that the dialog holds up, the later one is kept, unless the first has missed.
             if (!m_held_up_wait.has_value() || m_held_up_wait->dialog != *dialog || (!m_held_up_wait->click_missed && element.click >= m_held_up_wait->click)) {
-                m_held_up_wait = HeldUpWait { *dialog, element.click, element.asked, element.guards, element.loads_before };
+                m_held_up_wait = HeldUpWait { *dialog, element.click, element.asked, element.guards, element.loads_before, element.requests_before };
                 m_held_up_wait->input = element.input;
                 m_held_up_wait->input_page = element.input_page;
             }
@@ -3274,6 +3318,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     }
     if (status == "done"sv && element.type == "press"sv) {
         element.loads_before = m_loads_begun;
+        element.requests_before = m_network_request_count;
         enqueue_input_event(key_event(Web::KeyEvent::Type::KeyDown, element.key.code, element.key.code_point, element.modifiers));
         enqueue_input_event(key_event(Web::KeyEvent::Type::KeyUp, element.key.code, element.key.code_point, element.modifiers));
         element.input = next_input_event_id() - 1;
@@ -3330,6 +3375,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         if (auto click = prepared_click(page, *answer, Web::UniqueNodeID { static_cast<i64>(*node) }); click.has_value()) {
             element.click = m_server.next_request_id();
             element.loads_before = m_loads_begun;
+            element.requests_before = m_network_request_count;
             element.guards.clear();
             click_guarded(click->position, [&](Vector<u64> event_ids) {
                 for (auto& guard : click->guards) {
@@ -3354,6 +3400,12 @@ void EmacsWebView::element_request_timed_out(u64 id)
     // NB: A frame whose page has yet to be asked for its outline stays one line.
     if (element.outline.has_value()) {
         finish_outline(id);
+        return;
+    }
+    // NB: The page has handled the input, and no load came of it.
+    if (element.input_over_at.has_value() && !load_is_under_way(element.loads_before) && !download_under_way(element).has_value()) {
+        element.is_unsettled = true;
+        finish_element_request(id, {});
         return;
     }
     auto milliseconds = element.time.to_milliseconds();
@@ -3402,6 +3454,8 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Option
     done.set("request"sv, move(element->request));
     if (status.has_value())
         done.set("status"sv, *status);
+    if (element->is_unsettled)
+        done.set("settled"sv, false);
     if (!element->opened.is_empty()) {
         JsonArray opened;
         for (auto view : element->opened)
@@ -3586,6 +3640,7 @@ void EmacsWebView::confirm_answer(StringView type, JsonObject const& object)
     }
     auto& element = m_element_requests.find(id)->value;
     element.loads_before = m_loads_begun;
+    element.requests_before = m_network_request_count;
     element.awaits_tasks = true;
     element.awaits_load = true;
     ask_about_element(id);
@@ -3685,6 +3740,9 @@ void EmacsWebView::handle_dialog_closed(JsonObject const& object)
             return;
         }
         element.loads_before = held_up->loads_before;
+        element.requests_before = held_up->requests_before;
+        // NB: The page may have opened the dialog with what it got from the network, and goes on from there.
+        element.settles_again = true;
         element.input = held_up->input;
         element.input_page = held_up->input_page;
         if (held_up->click != 0 && !held_up->click_reported && held_up->page && held_up->page->is_open()) {

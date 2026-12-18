@@ -228,6 +228,18 @@ private:
         // The loads the view had begun when the click or other input was sent: the load of a document that had begun
         // by then is not waited for. With none, any load is.
         Optional<u64> loads_before {};
+        // The requests the view had counted then: those that the page has made since are waited for, until
+        // input_over_at is too long ago. With none, no request is: the view shows another document, or the wait
+        // took too long.
+        Optional<u64> requests_before {};
+        // When the page had handled the input and no load was under way: what the answer waits for from then on is
+        // what the page began with the input.
+        Optional<MonotonicTime> input_over_at {};
+        // The document is to run its tasks once more before the answer: it may ask the network for something then,
+        // or has what it asked for.
+        bool settles_again { false };
+        // The answer says that the page was not done with what the input began.
+        bool is_unsettled { false };
         // The page has yet to run the tasks that an answer to what it asked has queued.
         bool awaits_tasks { false };
         // What is left to wait for is a load.
@@ -381,6 +393,7 @@ private:
     void finish_outline(u64 id);
     static String element_error(ElementRequest const&, StringView obstacle);
     bool load_is_under_way(Optional<u64> loads_before = {}) const;
+    bool awaits_requests(ElementRequest&);
     Optional<u64> dialog_that_holds_the_page_up() const;
     Optional<String> download_under_way(ElementRequest const&) const;
     // NB: A page that did not answer in time is taken to have answered with nothing.
@@ -584,6 +597,7 @@ private:
     u64 m_network_request_count { 0 };
     // The requests that have not ended, by the number that the process of the page gave them, the oldest first.
     OrderedHashMap<u64, u64> m_network_requests_under_way;
+    MonotonicTime m_network_request_ended { MonotonicTime::now() };
     // The requests of the document that failed when the parser asked ahead, the oldest first.
     OrderedHashTable<String> m_requests_failed_ahead;
     // The page that made them.
@@ -598,14 +612,15 @@ private:
     u64 keep_refs_for_outline(ElementRequest&);
     void did_give_refs(ElementRequest const&, u64 next_ref);
     // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
-    // or none when the page had reported it, with what the page has reported since, and the load after it. The
-    // dialog_closed of a control connection that answers the dialog goes on waiting for it.
+    // or none when the page had reported it, with what the page has reported since, and the load and the requests
+    // after it. The dialog_closed of a control connection that answers the dialog goes on waiting for it.
     struct HeldUpWait {
         u64 dialog { 0 };
         u64 click { 0 };
         RefPtr<WebContentPage> page;
         Vector<NonnullRefPtr<WebContentPage>> guards;
         Optional<u64> loads_before;
+        Optional<u64> requests_before {};
         bool click_reported { false };
         bool click_missed { false };
         // The last input event of a press that the dialog holds up, and the page that it went to.
