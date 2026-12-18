@@ -528,19 +528,32 @@ EmacsWebView& EmacsServer::create_view(Web::DevicePixelSize size, double device_
 
 EmacsWebView* EmacsServer::open_view(Badge<EmacsWebView>, EmacsWebView& opener, Optional<CanonicalTraversable&> traversable)
 {
-    if (!has_ready_client() || !m_client.takes_popups || m_views.size() >= m_maximum_views)
+    // The window of a view that no client is shown is hidden as that view is, and no client has to take it.
+    auto is_hidden = !opener.is_visible_to_client();
+    Optional<String> refusal;
+    if (!is_hidden && !m_client.takes_popups)
+        refusal = "the client takes no windows that pages open"_string;
+    else if (m_views.size() >= m_maximum_views)
+        refusal = MUST(String::formatted("the server has {} views, which is as many as it can have", m_maximum_views));
+    else if (viewport_area_left_for(nullptr) < opener.viewport_area())
+        refusal = "the viewports of the views leave no room for a window of this size"_string;
+    if (refusal.has_value()) {
+        opener.did_refuse_window(refusal.release_value());
         return nullptr;
-    if (viewport_area_left_for(nullptr) < opener.viewport_area())
-        return nullptr;
+    }
 
     auto& view = create_view(opener.viewport_size(), opener.device_pixel_ratio(), traversable);
-    view.did_get_opened_by_page();
+    view.did_get_opened_by(opener.id());
+    opener.did_open_view(view.id());
+    if (is_hidden)
+        view.hide_from_client();
     auto created = view.description();
-    created.set("type"sv, "view_created"sv);
+    created.set("type"sv, is_hidden ? "view_added"sv : "view_created"sv);
     created.set("opener"sv, opener.id());
     send(created);
     if (traversable.has_value()) {
-        view.client_changed();
+        if (has_ready_client())
+            view.client_changed();
         return &view;
     }
     // NB: The caller loads a URL in a view for a tab once this returns, which the first state then tells.
@@ -713,6 +726,10 @@ void EmacsServer::handle_request_views(JsonObject const& message)
     for (auto const& view : m_views) {
         auto description = view->description();
         description.set("visible"sv, view->is_visible_to_client());
+        if (auto opener = view->opener(); opener.has_value())
+            description.set("opener"sv, *opener);
+        else
+            description.set("opener"sv, JsonValue {});
         view->add_state_to(description);
         views.must_append(move(description));
     }
@@ -801,6 +818,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("console_messages"sv);
     features.must_append("console_load_errors"sv);
     features.must_append("snapshot"sv);
+    features.must_append("control_popups"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

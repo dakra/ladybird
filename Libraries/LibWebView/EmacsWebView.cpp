@@ -761,7 +761,7 @@ void EmacsWebView::send_held_messages()
 
 void EmacsWebView::did_start_download()
 {
-    if (m_opened_by_page && !m_active_document_id.has_value())
+    if (m_opener.has_value() && !m_active_document_id.has_value())
         close_for_page();
 }
 
@@ -2627,7 +2627,37 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Option
     done.set("request"sv, move(element->request));
     if (status.has_value())
         done.set("status"sv, *status);
+    if (!element->opened.is_empty()) {
+        JsonArray opened;
+        for (auto view : element->opened)
+            opened.must_append(view);
+        done.set("opened"sv, move(opened));
+    }
+    if (element->popup_blocked.has_value())
+        done.set("popup_blocked"sv, element->popup_blocked.release_value());
     send(done);
+}
+
+// Whether what the page does now can come of the message: its click was sent, or it answered a dialog.
+static bool has_acted_on_the_page(auto const& element)
+{
+    return element.click != 0 || element.awaits_load || element.type == "dialog_closed"sv;
+}
+
+void EmacsWebView::did_open_view(u32 view)
+{
+    for (auto& [id, element] : m_element_requests) {
+        if (has_acted_on_the_page(element))
+            element.opened.append(view);
+    }
+}
+
+void EmacsWebView::did_refuse_window(String reason)
+{
+    for (auto& [id, element] : m_element_requests) {
+        if (has_acted_on_the_page(element))
+            element.popup_blocked = reason;
+    }
 }
 
 void EmacsWebView::fail_element_requests(StringView text)

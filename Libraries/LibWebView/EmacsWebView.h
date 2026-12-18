@@ -90,7 +90,12 @@ public:
         }
         return false;
     }
-    void did_get_opened_by_page() { m_opened_by_page = true; }
+    void did_get_opened_by(u32 opener) { m_opener = opener; }
+    // The view whose page opened this one, which may be closed by now.
+    Optional<u32> opener() const { return m_opener; }
+    // What the page did with a window that it asked for: the answers to the messages that wait tell it.
+    void did_open_view(u32 view);
+    void did_refuse_window(String reason);
 
     void handle_message(StringView type, JsonObject const&);
 
@@ -170,6 +175,10 @@ private:
         bool waited_for_load { false };
         // What was in the way the last time the page answered.
         String obstacle {};
+        // The views that the page has opened since the click was sent or the dialog answered, and why it got no view
+        // for a window.
+        Vector<u32> opened {};
+        Optional<String> popup_blocked {};
     };
 
     // An element a hint session labels, in the process hosting its document.
@@ -345,7 +354,7 @@ private:
     // Whether a client has been told of the view, in a welcome or a view_created message. Until then nothing about the
     // view is sent.
     bool m_client_knows_view { false };
-    bool m_opened_by_page { false };
+    Optional<u32> m_opener;
     // Whether the client wants the view shown, as it last said with set_visibility.
     bool m_visible_to_client { true };
     // Whether the view renders, which it does while it is visible to a client or a screenshot of it is being taken.
