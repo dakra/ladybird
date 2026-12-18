@@ -12,13 +12,23 @@
 #include <AK/StringBuilder.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
+#include <LibWeb/ARIA/AttributeNames.h>
+#include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/DOM/AccessibilityTree.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
+#include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
+#include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/HTMLSlotElement.h>
+#include <LibWeb/HTML/HTMLSlotElementInlines.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
+#include <LibWeb/HTML/HTMLUnknownElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/Page/Page.h>
@@ -82,6 +92,17 @@ static bool has_a_pointer(Web::DOM::Element const& element)
     return false;
 }
 
+// Whether a page has made an element one that a user acts on.
+static bool is_acted_on(Web::DOM::Element const& element)
+{
+    if (element.is_focusable() || element.has_attribute(Web::HTML::AttributeNames::onclick))
+        return true;
+    // An element that a script makes one to click has the cursor of a link as a rule. What is in it inherits the
+    // cursor, and is not what is clicked. An element without a box is not one that a click finds.
+    auto const* above = element.flat_tree_parent_element();
+    return !element.has_display_contents() && has_a_pointer(element) && !(above && has_a_pointer(*above));
+}
+
 // Whether a generic element is one that a user acts on.
 static bool takes_input(NodeData const& node)
 {
@@ -89,14 +110,185 @@ static bool takes_input(NodeData const& node)
         || node.expanded_state != NodeData::ExpandedState::NotApplicable || node.pressed_state != NodeData::PressedState::NotApplicable)
         return true;
     auto const* element = element_of(node);
-    if (!element)
+    return element && is_acted_on(*element);
+}
+
+// Whether the outline has a line for an element that the tree leaves out for want of a role: what a user looks at or
+// fills in, and an element of a tag of the page's own that a user acts on.
+static bool is_listed_beside_the_tree(Web::DOM::Element const& element)
+{
+    auto has_a_tag_of_the_page = is<Web::HTML::HTMLUnknownElement>(element) || element.local_name().view().contains(u'-');
+    if (!is<Web::HTML::HTMLCanvasElement>(element) && !is<Web::HTML::HTMLMediaElement>(element) && !is<Web::HTML::HTMLInputElement>(element)
+        && !(has_a_tag_of_the_page && is_acted_on(element)))
         return false;
-    if (element->is_focusable() || element->has_attribute(Web::HTML::AttributeNames::onclick))
-        return true;
-    // An element that a script makes one to click has the cursor of a link as a rule. What is in it inherits the
-    // cursor, and is not what is clicked. An element without a box is not one that a click finds.
-    auto const* above = element->flat_tree_parent_element();
-    return !element->has_display_contents() && has_a_pointer(*element) && !(above && has_a_pointer(*above));
+    if (auto style = element.computed_style(); style && style->visibility() != Web::CSS::Visibility::Visible)
+        return false;
+    return !first_is_one_of(element.role_or_default(), Web::ARIA::Role::none, Web::ARIA::Role::presentation);
+}
+
+// Calls a function with each node that the tree takes for what is in a node: those of the flat tree, without what the
+// browser put in an element.
+template<typename Callback>
+static void for_each_flat_tree_child(Web::DOM::Node& node, Callback callback)
+{
+    if (auto* element = as_if<Web::DOM::Element>(node)) {
+        if (auto shadow_root = element->shadow_root(); shadow_root && !shadow_root->is_user_agent_internal()) {
+            shadow_root->for_each_child([&](Web::DOM::Node& child) {
+                callback(child);
+                return IterationDecision::Continue;
+            });
+            return;
+        }
+        if (auto* slot = as_if<Web::HTML::HTMLSlotElement>(*element)) {
+            Web::HTML::assign_slottables_if_needed(*slot);
+            if (auto assigned = Web::HTML::assigned_nodes_internal(*slot); !assigned.is_empty()) {
+                for (auto const& assigned_node : assigned)
+                    callback(*assigned_node);
+                return;
+            }
+        }
+    }
+    node.for_each_child([&](Web::DOM::Node& child) {
+        callback(child);
+        return IterationDecision::Continue;
+    });
+}
+
+// The nodes of the tree of a document, with a node for each element beside the tree that the outline lists. Such a
+// node is in the node of what its element is in, where the element is among what that has in it, and has in it the
+// nodes of what is in the element. A node comes before what is in it.
+static Vector<NodeData> nodes_of(Web::DOM::Document& document)
+{
+    document.update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
+    auto nodes = document.build_accessibility_node_data();
+    auto* top = document.document_element();
+    if (!top || nodes.is_empty() || nodes[0].id != static_cast<i64>(top->unique_id().value()))
+        return nodes;
+
+    HashMap<i64, size_t> places;
+    for (size_t place = 0; place < nodes.size(); ++place)
+        places.set(nodes[place].id, place);
+
+    // The elements beside the tree that get a node, each with the id of the node that it is in. By the id of a node:
+    // where the added ones in it are, and the ids of all the nodes that are in it, in the order of the page.
+    GC::RootVector<GC::Ref<Web::DOM::Element>> elements_to_add;
+    Vector<i64> above_of_added;
+    HashMap<i64, size_t> places_of_added;
+    HashMap<i64, Vector<size_t>> added_in;
+    HashMap<i64, Vector<i64>> found_in;
+    // The node of the tree that an added node is in, which the tree gave what is in the element.
+    HashMap<i64, i64> tree_node_above;
+
+    GC::RootVector<GC::Ref<Web::DOM::Node>> to_visit;
+    Vector<i64> above_of;
+    auto visit_what_is_in = [&](Web::DOM::Node& node, i64 above) {
+        auto first = to_visit.size();
+        for_each_flat_tree_child(node, [&](Web::DOM::Node& child) {
+            to_visit.append(child);
+            above_of.append(above);
+        });
+        // NB: The first one is visited first.
+        to_visit.span().slice(first).reverse();
+    };
+    visit_what_is_in(*top, nodes[0].id);
+    while (!to_visit.is_empty()) {
+        auto node = to_visit.take_last();
+        auto above = above_of.take_last();
+        auto id = static_cast<i64>(node->unique_id().value());
+        auto* element = as_if<Web::DOM::Element>(*node);
+        auto has_a_node = places.contains(id);
+        if (!has_a_node && element) {
+            // NB: As the tree does: the roles that the walk works out can leave the layout out of date, and nothing
+            //     of an element that is not shown or is hidden from the tree is in it.
+            if (document.layout_is_known_stale())
+                document.update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
+            if ((!element->has_layout_box() && !element->has_display_contents()) || element->get_attribute(Web::ARIA::AttributeNames::aria_hidden) == u"true"sv)
+                continue;
+            if (is_listed_beside_the_tree(*element)) {
+                places_of_added.set(id, elements_to_add.size());
+                added_in.ensure(above).append(elements_to_add.size());
+                tree_node_above.set(id, tree_node_above.get(above).value_or(above));
+                elements_to_add.append(*element);
+                above_of_added.append(above);
+                has_a_node = true;
+            }
+        }
+        if (has_a_node)
+            found_in.ensure(above).append(id);
+        // NB: The tree has only the options of a select and their groups.
+        if (element && !is<Web::HTML::HTMLSelectElement>(*element))
+            visit_what_is_in(*element, has_a_node ? id : above);
+    }
+    if (elements_to_add.is_empty())
+        return nodes;
+
+    Vector<NodeData> added;
+    added.ensure_capacity(elements_to_add.size());
+    for (size_t index = 0; index < elements_to_add.size(); ++index)
+        added.unchecked_append(Web::DOM::build_accessibility_node_data_of_element(*elements_to_add[index], above_of_added[index]));
+
+    auto node_with = [&](i64 id) -> NodeData* {
+        if (auto place = places.get(id); place.has_value())
+            return &nodes[*place];
+        if (auto place = places_of_added.get(id); place.has_value())
+            return &added[*place];
+        return nullptr;
+    };
+    // An added node has the added nodes in it, and the nodes that the tree had in the node above for what is in the
+    // element.
+    for (auto& node : added) {
+        auto found = found_in.get(node.id);
+        if (!found.has_value())
+            continue;
+        for (auto id : *found) {
+            auto* below = node_with(id);
+            if (below->parent_id != node.id && below->parent_id != *tree_node_above.get(node.id))
+                continue;
+            below->parent_id = node.id;
+            node.child_ids.append(id);
+        }
+    }
+    // A node of the tree with added nodes in it has them where the page has their elements.
+    // NB: What the walk did not come by stays, behind the rest.
+    for (auto const& [id, _] : added_in) {
+        auto place = places.get(id);
+        if (!place.has_value())
+            continue;
+        Vector<i64> child_ids;
+        HashTable<i64> found;
+        for (auto child : *found_in.get(id)) {
+            if (node_with(child)->parent_id != id)
+                continue;
+            child_ids.append(child);
+            found.set(child);
+        }
+        for (auto child : nodes[*place].child_ids) {
+            auto const* below = node_with(child);
+            if (!found.contains(child) && (!below || below->parent_id == id))
+                child_ids.append(child);
+        }
+        nodes[*place].child_ids = move(child_ids);
+    }
+
+    Vector<NodeData> all;
+    all.ensure_capacity(nodes.size() + added.size());
+    // The added nodes to come, the next one last.
+    Vector<size_t> to_add;
+    auto add_what_is_in = [&](i64 id) {
+        auto in_node = added_in.get(id);
+        for (auto index = in_node.has_value() ? in_node->size() : 0; index-- > 0;)
+            to_add.append((*in_node)[index]);
+    };
+    for (auto& node : nodes) {
+        add_what_is_in(node.id);
+        all.unchecked_append(move(node));
+        while (!to_add.is_empty()) {
+            auto& next = added[to_add.take_last()];
+            add_what_is_in(next.id);
+            all.unchecked_append(move(next));
+        }
+    }
+    return all;
 }
 
 // An element that is there for what is in it.
@@ -283,8 +475,7 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
             return answer(obstacle);
     }
 
-    document->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
-    auto nodes = document->build_accessibility_node_data();
+    auto nodes = nodes_of(*document);
     // A link of the page's own document is told without what its URL has in common with the document's.
     auto is_document_of_page = page.has_local_traversable() && page.local_traversable()->active_document().ptr() == document.ptr();
     auto nodes_of_page = is_document_of_page ? nodes.size() : 0;
@@ -307,8 +498,7 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
         auto frame_document = local->active_document();
         if (!frame_document)
             continue;
-        frame_document->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
-        auto nodes_of_frame = frame_document->build_accessibility_node_data();
+        auto nodes_of_frame = nodes_of(*frame_document);
         if (nodes_of_frame.is_empty())
             continue;
         nodes_of_frame[0].parent_id = nodes[place].id;
@@ -449,8 +639,12 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
             builder.append(" url="sv);
             append_quoted(builder, url);
         }
-        if (!node.details->value.is_empty()) {
-            auto value = normalized(node.details->value);
+        auto value = normalized(node.details->value);
+        // NB: The tree has no text for the value of an input without a role, as one for a time or for files.
+        if (auto const* input = as_if<Web::HTML::HTMLInputElement>(element); input && value.is_empty() && node.role.is_empty()
+            && input->type_state() != Web::HTML::HTMLInputElement::TypeAttributeState::Password)
+            value = normalized(input->value().to_utf8());
+        if (!value.is_empty()) {
             builder.append(" value="sv);
             append_quoted(builder, value);
         } else if (node.details->value_numeric.has_value()) {

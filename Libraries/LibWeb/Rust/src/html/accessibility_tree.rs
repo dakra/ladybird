@@ -2681,6 +2681,30 @@ pub unsafe extern "C" fn rust_accessibility_tree_build_node_data(
     });
 }
 
+/// Hands `sink` the node data that the accessibility tree would have for `element`, through `callbacks`, with
+/// `parent_id` as its parent and without children. The tree need not expose the element.
+///
+/// # Safety
+///
+/// The element and the sink must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_accessibility_tree_build_node_data_of_element(
+    element: &NodeCell,
+    parent_id: i64,
+    context: *const c_void,
+    callbacks: &AccessibilityTreeCallbacks,
+    sink: *mut c_void,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    with_rooted_nodes(&mut main_thread, |main_thread, nodes| {
+        nodes.push(element);
+        let mut build = Build::new(main_thread, element.document(), context, callbacks);
+        build.update_layout_if_known_stale();
+        build.node_data(element, &[], nodes, parent_id, (0, 0), sink, false);
+    });
+}
+
 /// The name and description that the accessibility tree reports for `element`, as raw words of references to strings
 /// that pass to the caller.
 ///

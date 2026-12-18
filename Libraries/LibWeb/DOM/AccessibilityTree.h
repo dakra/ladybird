@@ -21,6 +21,8 @@ struct AccessibleNameContext {
 // NB: libweb_rust builds the accessibility tree, see Rust/src/html/accessibility_tree.rs.
 Utf16String accessibility_tree_as_json(Document&);
 void build_accessibility_node_data(Document&, Vector<WebView::AccessibilityNodeData>&, AccessibilityChangeTracker*);
+// The node data of one element, without children, whether or not the tree exposes the element.
+WEB_API WebView::AccessibilityNodeData build_accessibility_node_data_of_element(Element&, i64 parent_id = -1);
 Document::CachedAccessibleText compute_accessible_text(Element const&, Document const&);
 
 }

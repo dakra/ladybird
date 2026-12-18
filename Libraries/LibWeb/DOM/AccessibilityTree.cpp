@@ -222,6 +222,17 @@ void build_accessibility_node_data(Document& document, Vector<WebView::Accessibi
     RustFFI::rust_accessibility_tree_build_node_data(&document, &context, &s_callbacks, &sink, sink.keeps_records);
 }
 
+WebView::AccessibilityNodeData build_accessibility_node_data_of_element(Element& element, i64 parent_id)
+{
+    auto& document = element.document();
+    Layout::ForcedReadScope read { document };
+    AccessibleNameContext context { read, document };
+    Vector<WebView::AccessibilityNodeData> nodes;
+    AccessibilityNodeDataSink sink { document, nodes, nullptr, false, {} };
+    RustFFI::rust_accessibility_tree_build_node_data_of_element(&element, parent_id, &context, &s_callbacks, &sink);
+    return nodes.take_first();
+}
+
 Document::CachedAccessibleText compute_accessible_text(Element const& element, Document const& document)
 {
     Layout::ForcedReadScope read { document };
