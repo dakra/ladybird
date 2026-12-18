@@ -291,4 +291,46 @@ WEBVIEW_API Optional<Web::HTML::CrossProcessId> hint_navigable_from_name(StringV
 // item without a node is left out, and items beyond 1001 are.
 WEBVIEW_API ErrorOr<HintAnswer> parse_hint_answer(JsonValue const&);
 
+// A part of the outline of a page: the outline that one process made of a document, with the frames in it whose
+// documents another process hosts.
+struct OutlinePart {
+    struct Frame {
+        Web::HTML::CrossProcessId navigable;
+        // The line of the text that is the frame's, counted from 0, and how far in the lines below that one are.
+        size_t line { 0 };
+        size_t depth { 0 };
+        // Which of the parts of the outline is that of the frame's document, once a process gave it.
+        Optional<size_t> part {};
+    };
+    String text;
+    Vector<Frame> frames;
+};
+// A process tells no more frames of other processes in one part, and no frame further in.
+constexpr size_t maximum_outline_frames = 1024;
+constexpr size_t maximum_outline_depth = 4096;
+// An outline has no more bytes: what the parts have beyond is left out.
+constexpr size_t maximum_outline_bytes = 256 * MiB;
+
+struct OutlineAnswer {
+    OutlinePart part;
+    // The least ref that the page would give next.
+    u64 next_ref { 0 };
+};
+// The answer of a process that was asked for an outline. A frame that is not as OutlinePart has it is left out, and so
+// is one that does not come after the frame before it by its line.
+WEBVIEW_API ErrorOr<OutlineAnswer> parse_outline_answer(JsonObject const&);
+// The outline that the parts make: the first part, with every other part below the line of its frame. The frames of a
+// part are in the order of their lines.
+WEBVIEW_API String assemble_outline(ReadonlySpan<OutlinePart>);
+
+// The piece of an outline that a snapshot has: it begins `offset` bytes into the outline and has at most `limit` bytes.
+// It ends with a whole line, without the line end, unless one line alone is longer: that is cut between two characters,
+// and a limit below the length of a character gives that character.
+struct OutlinePiece {
+    StringView text;
+    // The offset of what follows the text, when anything does.
+    Optional<u64> next {};
+};
+WEBVIEW_API OutlinePiece piece_of_outline(StringView outline, u64 offset, u64 limit);
+
 }

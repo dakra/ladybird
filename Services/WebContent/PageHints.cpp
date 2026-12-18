@@ -444,6 +444,25 @@ static Optional<HitPoint> hit_point_of(Web::Page& page, Web::HTML::LocalNavigabl
     return hit_point_in(element);
 }
 
+// The content box of a frame that shows its document, in the viewport of the document that the frame is in: where it
+// begins, and the part of it that shows.
+struct FrameBox {
+    CSSPixelPoint origin;
+    CSSPixelRect visible;
+};
+
+static Optional<FrameBox> box_of_frame(Web::HTML::NavigableContainer const& container, Web::Layout::BegunRead const& read)
+{
+    auto const* layout_node = container.layout_node(read);
+    if (!layout_node || !Web::Painting::is_navigable_container_viewport_paintable(*layout_node))
+        return {};
+    auto content_box = Web::Painting::absolute_rect(*layout_node);
+    return FrameBox {
+        Web::Painting::rect_to_viewport(*layout_node, { content_box.location(), {} }, Web::Layout::RustFFI::ViewportSpace::VisualViewport).location(),
+        Web::Painting::rect_to_viewport(*layout_node, content_box, Web::Layout::RustFFI::ViewportSpace::VisualViewport),
+    };
+}
+
 struct Found {
     GC::Root<Web::DOM::Element> element;
     // The navigable of the element's document, or none for the page's traversable.
@@ -492,11 +511,9 @@ static void collect_document(Collection& collection, Web::DOM::Document& documen
             return TraversalDecision::Continue;
 
         if (auto* container = as_if<Web::HTML::NavigableContainer>(*element); container && container->content_navigable()) {
-            auto const* layout_node = container->layout_node(read);
-            if (layout_node && Web::Painting::is_navigable_container_viewport_paintable(*layout_node)) {
-                auto content_box = Web::Painting::absolute_rect(*layout_node);
-                auto origin = Web::Painting::rect_to_viewport(*layout_node, { content_box.location(), {} }, Web::Layout::RustFFI::ViewportSpace::VisualViewport).location().translated(offset);
-                auto visible = Web::Painting::rect_to_viewport(*layout_node, content_box, Web::Layout::RustFFI::ViewportSpace::VisualViewport).translated(offset).intersected(clip);
+            if (auto box = box_of_frame(*container, read); box.has_value()) {
+                auto origin = box->origin.translated(offset);
+                auto visible = box->visible.translated(offset).intersected(clip);
                 auto transparent = has_opacity_zero(*container, read);
                 if (is<Web::HTML::LocalNavigable>(*container->content_navigable())) {
                     if (!transparent)
@@ -578,12 +595,8 @@ static void drop_redundant(Vector<Found>& found)
     });
 }
 
-JsonValue collect(Web::Page& page)
+Vector<GC::Root<Web::HTML::LocalNavigable>> local_roots(Web::Page& page)
 {
-    clear(page);
-    auto& state = states().ensure(page.client().id());
-    auto scale = page.client().device_pixels_per_css_pixel();
-
     // NB: Page::local_roots() leaves out a local root inside a frame another process hosts.
     Vector<GC::Root<Web::HTML::LocalNavigable>> local_roots;
     if (page.has_top_level_traversable()) {
@@ -593,11 +606,19 @@ JsonValue collect(Web::Page& page)
                 local_roots.append(*local_navigable);
         }
     }
+    return local_roots;
+}
+
+JsonValue collect(Web::Page& page)
+{
+    clear(page);
+    auto& state = states().ensure(page.client().id());
+    auto scale = page.client().device_pixels_per_css_pixel();
 
     JsonArray roots;
     JsonArray frames;
     bool truncated = false;
-    for (auto& root : local_roots) {
+    for (auto& root : local_roots(page)) {
         auto document = root->active_document();
         if (!document)
             continue;
@@ -879,15 +900,68 @@ JsonValue prepare_activation(Web::Page& page, UniqueNodeID node_id)
     return answer;
 }
 
-Optional<CSSPixelPoint> hit_point_in_top_level_viewport(Web::Page& page, Web::DOM::Element& element)
+// Where the viewport of a document is in the viewport of its local root, and the part of it that shows there.
+struct Placement {
+    GC::Ref<Web::HTML::LocalNavigable> root;
+    CSSPixelPoint offset;
+    CSSPixelRect clip;
+};
+
+static Optional<Placement> placement_of(Web::DOM::Document& document)
 {
-    if (!page.has_local_traversable())
+    auto navigable = document.navigable();
+    if (!navigable || navigable->has_been_destroyed())
         return {};
-    auto& root = *page.local_traversable();
-    auto hit_point = hit_point_of(page, root, element, client_rects_of(element), {}, visible_part_of_root(root));
+    if (navigable->is_local_root())
+        return Placement { *navigable, {}, visible_part_of_root(*navigable) };
+    auto container = navigable->container();
+    if (!container)
+        return {};
+    auto around = placement_of(container->document());
+    if (!around.has_value())
+        return {};
+
+    Web::Layout::ForcedReadScope read { container->document() };
+    container->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
+    auto box = box_of_frame(*container, read);
+    if (!box.has_value())
+        return {};
+    return Placement { around->root, box->origin.translated(around->offset), box->visible.translated(around->offset).intersected(around->clip) };
+}
+
+Optional<PointInRoot> hit_point_in_local_root(Web::Page& page, Web::DOM::Element& element)
+{
+    auto placement = placement_of(element.document());
+    if (!placement.has_value())
+        return {};
+    auto hit_point = hit_point_of(page, placement->root, element, client_rects_of(element), placement->offset, placement->clip);
     if (!hit_point.has_value())
         return {};
-    return hit_point->point;
+    return PointInRoot { hit_point->point, placement->root };
+}
+
+Optional<RectInRoot> rect_in_local_root(Web::DOM::Element& element)
+{
+    auto placement = placement_of(element.document());
+    if (!placement.has_value())
+        return {};
+    Optional<CSSPixelRect> bounds;
+    for (auto const& rect : client_rects_of(element))
+        bounds = bounds.has_value() ? bounds->united(rect) : rect;
+    if (!bounds.has_value() || bounds->is_empty())
+        return {};
+    return RectInRoot { bounds->translated(placement->offset), placement->root };
+}
+
+JsonValue name_of_root(Web::Page& page, Web::HTML::LocalNavigable& root)
+{
+    auto root_id = root_id_of(page, root);
+    return root_id.has_value() ? JsonValue { root_name(root_id) } : JsonValue {};
+}
+
+String name_of_navigable(Web::HTML::CrossProcessId navigable)
+{
+    return root_name(navigable);
 }
 
 void guard_click(Web::Page& page, u64 request_id, Optional<UniqueNodeID> element, Optional<Web::HTML::CrossProcessId> frame, Optional<Web::HTML::CrossProcessId> root, Vector<u64> event_ids, Function<void(bool clicked)> on_finish)

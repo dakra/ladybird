@@ -1928,6 +1928,23 @@ void EmacsWebView::fail_pending_screenshot(StringView text)
 
 void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
 {
+    did_take_screenshot(screenshot);
+}
+
+Compositing::ScreenshotRequestId EmacsWebView::request_screenshot_of(WebContentPage& page)
+{
+    auto request_id = Application::the().request_screenshot(page, [weak_this = make_weak_ptr<EmacsWebView>()](Optional<Gfx::ShareableBitmap> screenshot) {
+        if (!weak_this)
+            return;
+        weak_this->m_pending_screenshot_request_id.clear();
+        weak_this->did_take_screenshot(screenshot.value_or({}));
+    });
+    m_pending_screenshot_request_id = request_id;
+    return request_id;
+}
+
+void EmacsWebView::did_take_screenshot(Gfx::ShareableBitmap const& screenshot)
+{
     // NB: A crash or another page in the view ends the request before its answer.
     if (!m_pending_screenshot.has_value())
         return;
@@ -2254,31 +2271,50 @@ void EmacsWebView::did_prepare_hint_activation(WebContentPage& page, u64 request
         return;
     }
 
-    auto refuse = [&] { send_hint_error("the element to activate cannot be clicked"sv, session_id); };
-    auto x = number(*answer, "x"sv);
-    auto y = number(*answer, "y"sv);
+    auto prepared = prepared_click(page, *answer, activation.node);
+    if (!prepared.has_value()) {
+        send_hint_error("the element to activate cannot be clicked"sv, session_id);
+        return;
+    }
+
+    HintClick click { session_id.as_integer<u64>(), {}, page, MonotonicTime::now() + hint_answer_timeout };
+    auto now = MonotonicTime::now();
+    m_hint_clicks.remove_all_matching([&](auto const&, auto const& click) { return click.deadline < now; });
+    click_guarded(prepared->position, [&](Vector<u64> event_ids) {
+        for (auto& guard : prepared->guards) {
+            guard.page->async_hints_guard_click(request_id, guard.element, guard.frame, guard.root, event_ids);
+            click.pages.append(guard.page);
+        }
+    });
+    m_hint_clicks.set(request_id, move(click));
+}
+
+Optional<EmacsWebView::PreparedClick> EmacsWebView::prepared_click(WebContentPage& page, JsonObject const& answer, Web::UniqueNodeID element) const
+{
+    auto x = number(answer, "x"sv);
+    auto y = number(answer, "y"sv);
     if (!x.has_value() || !y.has_value() || !(*x >= 0 && *x < maximum_viewport_dimension) || !(*y >= 0 && *y < maximum_viewport_dimension))
-        return refuse();
+        return {};
 
     // The local root the point is in must be one the process hosts.
     CanonicalNavigable const* root = &traversable();
-    if (auto name = answer->get_string("navigable"sv); name.has_value()) {
+    if (auto name = answer.get_string("navigable"sv); name.has_value()) {
         auto id = EmacsProtocol::hint_navigable_from_name(*name);
         auto navigable = id.has_value() ? traversable().find(*id) : OptionalNone {};
         if (!navigable.has_value() || !navigable->has_remote_host())
-            return refuse();
+            return {};
         root = &*navigable;
     }
     if (traversable().page_hosting(*root).ptr() != &page)
-        return refuse();
+        return {};
 
     // The click goes into the view at the point in its viewport, as a click of the user's mouse does, so each process
     // the events pass through hit-tests them on their way: those hosting a document around the element must find the frame
     // the element is in, the one hosting the element must find the element.
     auto offset = traversable().local_root_offset(*root);
-    Gfx::IntPoint position { static_cast<int>(*x) + offset.x().value(), static_cast<int>(*y) + offset.y().value() };
-    if (!Gfx::IntRect { {}, viewport_size().to_type<int>() }.contains(position))
-        return refuse();
+    PreparedClick click { { static_cast<int>(*x) + offset.x().value(), static_cast<int>(*y) + offset.y().value() }, {} };
+    if (!Gfx::IntRect { {}, viewport_size().to_type<int>() }.contains(click.position))
+        return {};
 
     // The local root that holds a navigable in the process hosting it: none for the top-level traversable.
     auto local_root_id_of = [](CanonicalNavigable const& navigable) -> Optional<Web::HTML::CrossProcessId> {
@@ -2288,33 +2324,16 @@ void EmacsWebView::did_prepare_hint_activation(WebContentPage& page, u64 request
         }
         return {};
     };
-    struct Guard {
-        NonnullRefPtr<WebContentPage> page;
-        Optional<Web::UniqueNodeID> element;
-        Optional<Web::HTML::CrossProcessId> frame;
-        Optional<Web::HTML::CrossProcessId> root;
-    };
-    Vector<Guard> guards;
-    guards.append({ page, activation.node, {}, local_root_id_of(*root) });
+    click.guards.append({ page, element, {}, local_root_id_of(*root) });
     for (auto const* navigable = root; navigable; navigable = navigable->parent()) {
         if (!navigable->has_remote_host())
             continue;
         auto parent_page = traversable().page_hosting(*navigable->parent());
         if (!parent_page || !parent_page->is_open())
-            return refuse();
-        guards.append({ *parent_page, {}, navigable->id(), local_root_id_of(*navigable->parent()) });
+            return {};
+        click.guards.append({ *parent_page, {}, navigable->id(), local_root_id_of(*navigable->parent()) });
     }
-
-    HintClick click { session_id.as_integer<u64>(), {}, page, MonotonicTime::now() + hint_answer_timeout };
-    auto now = MonotonicTime::now();
-    m_hint_clicks.remove_all_matching([&](auto const&, auto const& click) { return click.deadline < now; });
-    click_guarded(position, [&](Vector<u64> event_ids) {
-        for (auto& guard : guards) {
-            guard.page->async_hints_guard_click(request_id, guard.element, guard.frame, guard.root, event_ids);
-            click.pages.append(guard.page);
-        }
-    });
-    m_hint_clicks.set(request_id, move(click));
+    return click;
 }
 
 void EmacsWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u64> event_ids)> const& guard)
@@ -2335,32 +2354,46 @@ void EmacsWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u6
 
 void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_id, bool clicked)
 {
-    // NB: The process guarding the click of an element says how it ended, as it does for a hint.
+    // NB: The processes guarding the click of an element say how it ended, as they do for a hint: the one that has the
+    //     element that it was clicked, and any of them that the click missed. A process that let the press through
+    //     cancels it.
+    auto guards_the_click = [&](auto const& guards) {
+        return any_of(guards, [&](auto const& guarding) { return guarding.ptr() == &page; });
+    };
+    auto cancel = [&](auto const& guards) {
+        for (auto& guarding : guards) {
+            if (guarding->is_open())
+                guarding->async_hints_cancel_click(request_id);
+        }
+    };
     Optional<u64> element_id;
     for (auto const& [id, element] : m_element_requests) {
-        if (element.click == request_id && element.asked.ptr() == &page)
+        if (element.click == request_id && guards_the_click(element.guards))
             element_id = id;
     }
     if (element_id.has_value()) {
         auto& element = m_element_requests.find(*element_id)->value;
         if (!clicked) {
-            if (page.is_open())
-                page.async_hints_cancel_click(request_id);
+            cancel(element.guards);
             finish_element_request(*element_id, element.type == "click"sv ? "the element moved or was covered before the click"_string : "the dialog was closed, but the click that it held up did not reach its element"_string);
             return;
         }
+        if (element.asked.ptr() != &page)
+            return;
         // The page has had the click. A load that began meanwhile is waited for.
         element.click = 0;
         element.awaits_load = true;
         ask_about_element(*element_id);
         return;
     }
-    if (m_held_up_wait.has_value() && m_held_up_wait->click == request_id && m_held_up_wait->page.ptr() == &page) {
+    if (m_held_up_wait.has_value() && m_held_up_wait->click == request_id && guards_the_click(m_held_up_wait->guards)) {
+        if (clicked && m_held_up_wait->page.ptr() != &page)
+            return;
         // NB: The click was answered when the dialog held it up. A dialog_closed that waits later hears how it ended.
         m_held_up_wait->click_reported = true;
         m_held_up_wait->click_missed = !clicked;
-        if (!clicked && page.is_open())
-            page.async_hints_cancel_click(request_id);
+        if (!clicked)
+            cancel(m_held_up_wait->guards);
         return;
     }
 
@@ -2428,7 +2461,7 @@ u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsP
     });
     auto retry = Core::Timer::create_single_shot(element_retry_interval, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
         if (weak_this)
-            weak_this->ask_about_element(id);
+            weak_this->retry_element_request(id);
     });
     m_element_requests.set(id,
         ElementRequest {
@@ -2509,7 +2542,7 @@ void EmacsWebView::fail_requests_that_a_dialog_holds_up()
     // does not answer until the dialog is closed.
     Vector<u64> asked;
     for (auto const& [id, element] : m_element_requests) {
-        if (element.question != 0 && !has_acted_on_the_page(element) && EmacsServer::control_connection_of(element.request).has_value())
+        if (element.question != 0 && !element.outline.has_value() && !has_acted_on_the_page(element) && EmacsServer::control_connection_of(element.request).has_value())
             asked.append(id);
     }
     for (auto id : asked)
@@ -2528,10 +2561,12 @@ void EmacsWebView::ask_about_element(u64 id)
         // press and to run the tasks that they queued, then a load and the downloads that began since they were sent.
         // A wait_for_load waits for any load, and for the downloads that began since it came.
         auto has_sent_input = element.awaits_tasks || (element.input != 0 && !has_pending_input_event(element.input));
-        if (has_sent_input && (element.question == 0 || element.asked.ptr() != &page())) {
+        // NB: The keys of a press went to the page that has the focus, which queued what they led to.
+        auto& settling = element.input_page && element.input_page->is_open() && hosts_a_document(*element.input_page) ? *element.input_page : page();
+        if (has_sent_input && (element.question == 0 || element.asked.ptr() != &settling)) {
             element.question = m_server.next_request_id();
-            element.asked = page();
-            page().async_act_on_element(element.question, "settled"_string, {}, {}, {});
+            element.asked = settling;
+            settling.async_act_on_element(element.question, "settled"_string, {}, {}, {}, {}, {});
         }
         auto waits_for_input = element.click != 0 || element.input != 0 || element.awaits_tasks;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
@@ -2557,8 +2592,9 @@ void EmacsWebView::ask_about_element(u64 id)
             }
             // NB: Of two clicks that the dialog holds up, the later one is kept, unless the first has missed.
             if (!m_held_up_wait.has_value() || m_held_up_wait->dialog != *dialog || (!m_held_up_wait->click_missed && element.click >= m_held_up_wait->click)) {
-                m_held_up_wait = HeldUpWait { *dialog, element.click, element.asked, element.loads_before };
+                m_held_up_wait = HeldUpWait { *dialog, element.click, element.asked, element.guards, element.loads_before };
                 m_held_up_wait->input = element.input;
+                m_held_up_wait->input_page = element.input_page;
             }
             finish_element_request(id, {});
             return;
@@ -2571,15 +2607,202 @@ void EmacsWebView::ask_about_element(u64 id)
         element.retry->start(element.input != 0 && has_pending_input_event(element.input) ? input_retry_interval : element_retry_interval);
         return;
     }
-    element.question = m_server.next_request_id();
-    element.asked = page();
-    auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
-    // A press without an element asks whether the page takes the key.
-    auto action = element.type == "press"sv && !selector.has_value() && !element.ref.has_value() ? "ready"_string : element.type;
-    if (element.type == "request_snapshot"sv)
-        page().async_outline_page(element.question, move(selector), element.ref, m_next_ref, element.offset, element.limit);
+    element.pages_to_ask.clear();
+    element.pages_to_place_frames.clear();
+    element.places_frames = false;
+    element.finds = false;
+    element.hidden_frames.clear();
+    element.outline.clear();
+    element.obstacle_of_round = {};
+    element.frames_to_show.clear();
+    element.page_with_element = nullptr;
+    element.has_shown_frames = false;
+    // An element can be in any document of the view. A press without an element asks the page of the top-level
+    // document whether it takes the key, and an outline of the page begins with that document.
+    if (element.selector.has_value() || element.ref.has_value())
+        element.pages_to_ask = pages_with_documents();
     else
-        page().async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, Utf16String::from_utf8(element.text));
+        element.pages_to_ask.append(page());
+    // NB: A page tells of its frames after the pages of the frames around its outermost one have.
+    if (element.pages_to_ask.size() > 1)
+        element.pages_to_place_frames = element.pages_to_ask;
+    ask_next_page_about_element(id);
+}
+
+Vector<NonnullRefPtr<WebContentPage>> EmacsWebView::pages_with_documents() const
+{
+    Vector<NonnullRefPtr<WebContentPage>> pages;
+    pages.append(page());
+    traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        auto host = traversable().page_hosting(navigable);
+        if (host && host->is_open() && !any_of(pages, [&](auto const& known) { return known.ptr() == host.ptr(); }))
+            pages.append(host.release_nonnull());
+        return IterationDecision::Continue;
+    });
+    return pages;
+}
+
+void EmacsWebView::retry_element_request(u64 id)
+{
+    auto found = m_element_requests.find(id);
+    if (found == m_element_requests.end())
+        return;
+    auto& element = found->value;
+    if (element.question != 0 && element.has_grace) {
+        NonnullRefPtr<WebContentPage> asked = *element.asked;
+        did_act_on_element(asked, element.question, {}, false);
+        return;
+    }
+    ask_about_element(id);
+}
+
+// A page that hosts only documents of frames has this long to answer: after that it is taken to have nothing to say, so
+// that it does not hold up what the other pages have.
+static constexpr auto frame_page_grace = AK::Duration::from_milliseconds(500);
+
+void EmacsWebView::ask_next_page_about_element(u64 id)
+{
+    auto& element = m_element_requests.find(id)->value;
+    element.question = m_server.next_request_id();
+    element.retry->stop();
+    element.finds = false;
+    element.pages_to_place_frames.remove_all_matching([](auto const& page) { return !page->is_open(); });
+    element.places_frames = !element.pages_to_place_frames.is_empty();
+    auto asked = element.places_frames ? element.pages_to_place_frames.take_first() : element.pages_to_ask.take_first();
+    element.asked = asked;
+    element.has_grace = asked.ptr() != &page();
+    if (element.has_grace)
+        element.retry->start(frame_page_grace);
+    if (element.places_frames) {
+        asked->async_act_on_element(element.question, "place_frames"_string, {}, {}, {}, {}, {});
+        return;
+    }
+    if (element.type == "request_snapshot"sv) {
+        auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
+        asked->async_outline_page(element.question, move(selector), element.ref, {}, hidden_frames_of(element, asked), keep_refs_for_outline(element));
+        return;
+    }
+    // A page of frames is first asked whether it has the element, and only the one that has it is told what to do with
+    // it: no other hears the text of a fill, and one that answers too late has done nothing to its documents.
+    element.finds = element.has_grace && element.type != "wait_for"sv;
+    act_on_element_of(element, asked);
+}
+
+void EmacsWebView::act_on_element_of(ElementRequest const& element, WebContentPage& asked)
+{
+    auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
+    auto action = element.type;
+    if (element.finds)
+        action = "wait_for"_string;
+    else if (element.type == "press"sv && !selector.has_value() && !element.ref.has_value())
+        action = "ready"_string;
+    auto text = element.finds ? Utf16String {} : Utf16String::from_utf8(element.text);
+    asked.async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, move(text), {}, hidden_frames_of(element, asked));
+}
+
+Vector<Web::HTML::CrossProcessId> EmacsWebView::hidden_frames_of(ElementRequest const& element, WebContentPage const& page) const
+{
+    Vector<Web::HTML::CrossProcessId> hidden;
+    if (element.hidden_frames.is_empty())
+        return hidden;
+    traversable().for_each_in_subtree([&](CanonicalNavigable const& navigable) {
+        if (!navigable.has_remote_host() || traversable().page_hosting(navigable).ptr() != &page)
+            return IterationDecision::Continue;
+        for (auto const* around = &navigable; around; around = around->parent()) {
+            if (element.hidden_frames.contains(around->id())) {
+                hidden.append(navigable.id());
+                break;
+            }
+        }
+        return IterationDecision::Continue;
+    });
+    return hidden;
+}
+
+bool EmacsWebView::hosts_a_document(WebContentPage const& page) const
+{
+    return any_of(pages_with_documents(), [&](auto const& hosting) { return hosting.ptr() == &page; });
+}
+
+void EmacsWebView::show_next_frame(u64 id)
+{
+    auto& element = m_element_requests.find(id)->value;
+    while (!element.frames_to_show.is_empty()) {
+        auto shown = element.frames_to_show.take_first();
+        if (!shown.around->is_open())
+            continue;
+        element.question = m_server.next_request_id();
+        element.asked = shown.around;
+        shown.around->async_act_on_element(element.question, "show_frame"_string, {}, {}, {}, shown.frame, {});
+        element.has_grace = true;
+        element.retry->start(frame_page_grace);
+        return;
+    }
+    // The page that has the element knows where its frame is, and is asked again.
+    auto with_element = element.page_with_element.release_nonnull();
+    if (!with_element->is_open()) {
+        ask_about_element(id);
+        return;
+    }
+    element.pages_to_ask.prepend(move(with_element));
+    ask_next_page_about_element(id);
+}
+
+// NB: The refs that a page gives beyond these for one outline are not kept from the pages that are asked later.
+static constexpr u64 refs_for_an_outline = 1'000'000;
+
+u64 EmacsWebView::keep_refs_for_outline(ElementRequest& element)
+{
+    element.first_new_ref = m_next_ref;
+    m_next_ref += refs_for_an_outline;
+    return element.first_new_ref;
+}
+
+void EmacsWebView::did_give_refs(ElementRequest const& element, u64 next_ref)
+{
+    if (m_next_ref == element.first_new_ref + refs_for_an_outline)
+        m_next_ref = element.first_new_ref;
+    m_next_ref = max(m_next_ref, min(next_ref, element.first_new_ref + refs_for_an_outline));
+}
+
+void EmacsWebView::ask_for_next_frame_of_outline(u64 id)
+{
+    auto& element = m_element_requests.find(id)->value;
+    auto& outline = *element.outline;
+    for (; outline.part < outline.parts.size(); ++outline.part, outline.frame = 0) {
+        for (; outline.frame < outline.parts[outline.part].frames.size(); ++outline.frame) {
+            auto frame = outline.parts[outline.part].frames[outline.frame].navigable;
+            // A page tells of the frames in its documents, each once.
+            auto navigable = traversable().find(frame);
+            if (!navigable.has_value() || !navigable->has_remote_host() || !navigable->parent())
+                continue;
+            if (traversable().page_hosting(*navigable->parent()).ptr() != outline.hosts[outline.part].ptr())
+                continue;
+            auto host = traversable().page_hosting(*navigable);
+            if (!host || !host->is_open() || outline.asked_for.set(frame) != HashSetResult::InsertedNewEntry)
+                continue;
+            element.question = m_server.next_request_id();
+            element.asked = host;
+            host->async_outline_page(element.question, {}, {}, frame, {}, keep_refs_for_outline(element));
+            element.has_grace = true;
+            element.retry->start(frame_page_grace);
+            return;
+        }
+    }
+    finish_outline(id);
+}
+
+void EmacsWebView::finish_outline(u64 id)
+{
+    auto const& element = m_element_requests.find(id)->value;
+    auto outline = EmacsProtocol::assemble_outline(element.outline->parts);
+    auto piece = EmacsProtocol::piece_of_outline(outline, element.offset, element.limit);
+    auto snapshot = message("snapshot"sv);
+    snapshot.set("text"sv, MUST(String::from_utf8(piece.text)));
+    snapshot.set("total"sv, static_cast<u64>(outline.bytes().size()));
+    if (piece.next.has_value())
+        snapshot.set("next"sv, *piece.next);
+    finish_element_request(id, {}, {}, move(snapshot));
 }
 
 String EmacsWebView::element_error(ElementRequest const& element, StringView obstacle)
@@ -2596,6 +2819,8 @@ String EmacsWebView::element_error(ElementRequest const& element, StringView obs
         return element.selector.has_value() ? wire_formatted("nothing matches {}", selector) : "the view has no page"_string;
     if (obstacle == "hidden"sv)
         return element.ref.has_value() ? wire_formatted("{} does not show", found) : wire_formatted("nothing that matches {} shows", selector);
+    if (obstacle == "silent"sv)
+        return wire_formatted("a frame of the page gave no answer, and the rest of the page does not have {}", element.ref.has_value() ? found : wire_formatted("what {} matches", selector));
     if (obstacle == "disabled"sv)
         return wire_formatted("{} is disabled", found);
     if (obstacle == "read_only"sv)
@@ -2617,7 +2842,7 @@ String EmacsWebView::element_error(ElementRequest const& element, StringView obs
     return "the page gave an answer that cannot be used"_string;
 }
 
-void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonValue const& result)
+void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonValue const& result, bool in_time)
 {
     // NB: Only the page that was asked answers, and an answer can come after the time is over.
     Optional<u64> id;
@@ -2629,19 +2854,112 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         return;
     auto& element = m_element_requests.find(*id)->value;
     element.question = 0;
-    // What a page of another process found is no element of this view's document.
-    if (&page != &this->page()) {
+    element.has_grace = false;
+    element.retry->stop();
+    auto const* answer = result.is_object() ? &result.as_object() : nullptr;
+    auto status = answer ? answer->get_string("status"sv).value_or({}) : String {};
+    // A page told of the frames in its documents: those of the view that are in a document that the page hosts.
+    if (element.places_frames) {
+        // NB: Whether the frames of a page that gave no answer show is not known, so what is in them is left alone.
+        if (!in_time) {
+            traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& frame) {
+                if (frame.parent() && traversable().page_hosting(*frame.parent()).ptr() == &page && traversable().page_hosting(frame).ptr() != &page)
+                    element.hidden_frames.set(frame.id());
+                return IterationDecision::Continue;
+            });
+        }
+        if (auto hidden = answer ? answer->get_array("hidden"sv) : Optional<JsonArray const&> {}; hidden.has_value()) {
+            hidden->for_each([&](JsonValue const& name) {
+                auto id_of_frame = name.is_string() ? EmacsProtocol::hint_navigable_from_name(name.as_string()) : Optional<Web::HTML::CrossProcessId> {};
+                auto frame = id_of_frame.has_value() ? traversable().find(*id_of_frame) : OptionalNone {};
+                if (frame.has_value() && frame->parent() && traversable().page_hosting(*frame->parent()).ptr() == &page)
+                    element.hidden_frames.set(*id_of_frame);
+            });
+        }
+        ask_next_page_about_element(*id);
+        return;
+    }
+    // NB: A page that gives no outline has given no ref, unless it has yet to answer.
+    if (element.type == "request_snapshot"sv && in_time) {
+        if (auto next_ref = status == "outline"sv ? answer->get_u64("next_ref"sv) : Optional<u64> { element.first_new_ref }; next_ref.has_value())
+            did_give_refs(element, *next_ref);
+    }
+
+    // The outline of a frame's document goes below the line of the frame. A page that has none to give leaves the
+    // frame one line.
+    if (element.outline.has_value()) {
+        auto& outline = *element.outline;
+        if (auto part = status == "outline"sv ? EmacsProtocol::parse_outline_answer(*answer) : Error::from_string_literal("no outline"); !part.is_error()) {
+            outline.parts[outline.part].frames[outline.frame].part = outline.parts.size();
+            outline.parts.append(move(part.value().part));
+            outline.hosts.append(page);
+        }
+        ++outline.frame;
+        ask_for_next_frame_of_outline(*id);
+        return;
+    }
+    // A page around the frame of the element has scrolled it into view and told where it is.
+    if (element.page_with_element) {
+        show_next_frame(*id);
+        return;
+    }
+    // What a page that no longer hosts a document of the view found is no element of the view.
+    if (!hosts_a_document(page)) {
         ask_about_element(*id);
         return;
     }
 
-    auto const* answer = result.is_object() ? &result.as_object() : nullptr;
-    auto status = answer ? answer->get_string("status"sv).value_or({}) : String {};
+    // The page of a frame has the element, and is told what to do with it.
+    // NB: It has the rest of the time for that, as the page of the top-level document has: what one page has begun is
+    // not left to the next.
+    if (exchange(element.finds, false) && in_time && status == "done"sv) {
+        element.obstacle = {};
+        element.question = m_server.next_request_id();
+        element.asked = page;
+        act_on_element_of(element, page);
+        return;
+    }
+
     if (status == "settled"sv && (element.input != 0 || element.awaits_tasks)) {
         element.input = 0;
         element.awaits_tasks = false;
         ask_about_element(*id);
         return;
+    }
+    // A page that does not have the element leaves it to the next one, and so does one that did not answer in time.
+    // When none has it, what was in the way is what the pages told: that a match does not show, before that a page
+    // was silent, before that nothing matches.
+    if (!in_time)
+        status = "silent"_string;
+    if (status.is_one_of("missing"sv, "hidden"sv, "stale"sv, "silent"sv)) {
+        if (element.obstacle_of_round.is_empty() || status == "hidden"sv || (status == "silent"sv && element.obstacle_of_round != "hidden"sv))
+            element.obstacle_of_round = status;
+        element.pages_to_ask.remove_all_matching([](auto const& to_ask) { return !to_ask->is_open(); });
+        if (!element.pages_to_ask.is_empty()) {
+            ask_next_page_about_element(*id);
+            return;
+        }
+        status = element.obstacle_of_round;
+    }
+    // A page whose element is in a frame that another process hosts gives no point of the element while the frame is
+    // out of the view of a document around it. So the pages around the frame scroll it into view and tell where it is,
+    // and the page is asked again.
+    if (status.is_one_of("click"sv, "covered"sv) && !element.has_shown_frames) {
+        auto root = answer->get_string("navigable"sv).map([](auto const& name) { return EmacsProtocol::hint_navigable_from_name(name); }).value_or({});
+        auto navigable = root.has_value() ? traversable().find(*root) : OptionalNone {};
+        if (navigable.has_value() && navigable->has_remote_host() && traversable().page_hosting(*navigable).ptr() == &page) {
+            for (auto const* shown = &*navigable; shown->parent(); shown = shown->parent()) {
+                auto around = shown->has_remote_host() ? traversable().page_hosting(*shown->parent()) : nullptr;
+                if (around && around->is_open())
+                    element.frames_to_show.prepend({ around.release_nonnull(), shown->id() });
+            }
+        }
+        if (!element.frames_to_show.is_empty()) {
+            element.has_shown_frames = true;
+            element.page_with_element = page;
+            show_next_frame(*id);
+            return;
+        }
     }
     if (status == "done"sv && element.type.is_one_of("wait_for"sv, "fill"sv, "hover"sv)) {
         finish_element_request(*id, {});
@@ -2652,17 +2970,18 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         enqueue_input_event(key_event(Web::KeyEvent::Type::KeyDown, element.key.code, element.key.code_point, element.modifiers));
         enqueue_input_event(key_event(Web::KeyEvent::Type::KeyUp, element.key.code, element.key.code_point, element.modifiers));
         element.input = next_input_event_id() - 1;
+        element.input_page = focused_navigable_host();
         element.awaits_load = true;
         ask_about_element(*id);
         return;
     }
-    if (status.is_one_of("missing"sv, "hidden"sv, "disabled"sv, "read_only"sv, "covered"sv, "dialog"sv, "paused"sv)) {
+    if (status.is_one_of("missing"sv, "hidden"sv, "silent"sv, "disabled"sv, "read_only"sv, "covered"sv, "dialog"sv, "paused"sv)) {
         if (status == "dialog"sv && EmacsServer::control_connection_of(element.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
             finish_element_request(*id, MUST(String::from_utf8(dialog_in_the_way)));
             return;
         }
         element.obstacle = move(status);
-        element.retry->start();
+        element.retry->start(element_retry_interval);
         return;
     }
     if (status.is_one_of("bad_selector"sv, "stale"sv, "not_fillable"sv, "no_option"sv, "unfocused"sv)) {
@@ -2671,17 +2990,11 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     }
 
     if (status == "outline"sv && element.type == "request_snapshot"sv) {
-        auto text = answer->get_string("text"sv);
-        auto total = answer->get_u64("total"sv);
-        auto next_ref = answer->get_u64("next_ref"sv);
-        if (text.has_value() && total.has_value() && next_ref.has_value()) {
-            m_next_ref = max(m_next_ref, *next_ref);
-            auto snapshot = message("snapshot"sv);
-            snapshot.set("text"sv, text.release_value());
-            snapshot.set("total"sv, *total);
-            if (auto next = answer->get_u64("next"sv); next.has_value())
-                snapshot.set("next"sv, *next);
-            finish_element_request(*id, {}, {}, move(snapshot));
+        if (auto part = EmacsProtocol::parse_outline_answer(*answer); !part.is_error()) {
+            element.outline = ElementRequest::Outline { {}, {}, {}, 0, 0 };
+            element.outline->parts.append(move(part.value().part));
+            element.outline->hosts.append(page);
+            ask_for_next_frame_of_outline(*id);
             return;
         }
     }
@@ -2696,23 +3009,29 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         screenshot.timeout->stop();
         screenshot.retry->stop();
         set_pending_screenshot({ move(screenshot.request), move(screenshot.path), page, true });
-        page.async_take_dom_node_screenshot(request_screenshot_of_page(), Web::UniqueNodeID { static_cast<i64>(*node) });
+        // NB: A page takes a screenshot of a node of its top-level document alone, and has none in a process that
+        //     hosts the document of a frame only.
+        auto request = request_screenshot_of(page);
+        if (answer->get_bool("in_frame"sv).value_or(false))
+            page.async_take_element_screenshot(request, Web::UniqueNodeID { static_cast<i64>(*node) });
+        else
+            page.async_take_dom_node_screenshot(request, Web::UniqueNodeID { static_cast<i64>(*node) });
         return;
     }
 
-    auto x = answer ? number(*answer, "x"sv) : Optional<double> {};
-    auto y = answer ? number(*answer, "y"sv) : Optional<double> {};
-    if (status == "click"sv && element.type == "click"sv && node.has_value() && x.has_value() && y.has_value()
-        && *x >= 0 && *x < maximum_viewport_dimension && *y >= 0 && *y < maximum_viewport_dimension) {
-        Gfx::IntPoint position { static_cast<int>(*x), static_cast<int>(*y) };
-        if (Gfx::IntRect { {}, viewport_size().to_type<int>() }.contains(position)) {
+    if (status == "click"sv && element.type == "click"sv && node.has_value()) {
+        if (auto click = prepared_click(page, *answer, Web::UniqueNodeID { static_cast<i64>(*node) }); click.has_value()) {
             element.click = m_server.next_request_id();
             element.loads_before = m_loads_begun;
-            click_guarded(position, [&](Vector<u64> event_ids) {
-                page.async_hints_guard_click(element.click, Web::UniqueNodeID { static_cast<i64>(*node) }, {}, {}, move(event_ids));
+            element.guards.clear();
+            click_guarded(click->position, [&](Vector<u64> event_ids) {
+                for (auto& guard : click->guards) {
+                    guard.page->async_hints_guard_click(element.click, guard.element, guard.frame, guard.root, event_ids);
+                    element.guards.append(guard.page);
+                }
             });
             // NB: A dialog can hold the click up.
-            element.retry->start();
+            element.retry->start(element_retry_interval);
             return;
         }
     }
@@ -2725,12 +3044,19 @@ void EmacsWebView::element_request_timed_out(u64 id)
     if (found == m_element_requests.end())
         return;
     auto& element = found->value;
+    // NB: A frame whose page has yet to be asked for its outline stays one line.
+    if (element.outline.has_value()) {
+        finish_outline(id);
+        return;
+    }
     auto milliseconds = element.time.to_milliseconds();
     String error;
     if (element.click != 0) {
         // NB: The click does not come after its answer.
-        if (element.asked && element.asked->is_open())
-            element.asked->async_hints_cancel_click(element.click);
+        for (auto& guarding : element.guards) {
+            if (guarding->is_open())
+                guarding->async_hints_cancel_click(element.click);
+        }
         error = element.type == "click"sv
             ? wire_formatted("the click was not over within {} ms", milliseconds)
             : wire_formatted("the dialog was closed, but the click that it held up was not over within {} ms", milliseconds);
@@ -3053,9 +3379,11 @@ void EmacsWebView::handle_dialog_closed(JsonObject const& object)
         }
         element.loads_before = held_up->loads_before;
         element.input = held_up->input;
+        element.input_page = held_up->input_page;
         if (held_up->click != 0 && !held_up->click_reported && held_up->page && held_up->page->is_open()) {
             element.click = held_up->click;
             element.asked = held_up->page;
+            element.guards = move(held_up->guards);
         } else {
             element.awaits_load = true;
         }

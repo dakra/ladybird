@@ -781,4 +781,99 @@ HintList merge_hint_answers(Vector<HintAnswerFromProcess> const& answers, Vector
     return list;
 }
 
+ErrorOr<OutlineAnswer> parse_outline_answer(JsonObject const& object)
+{
+    auto text = object.get_string("text"sv);
+    auto next_ref = object.get_u64("next_ref"sv);
+    if (!text.has_value() || !next_ref.has_value())
+        return Error::from_string_literal("an outline needs text and the next ref");
+
+    OutlineAnswer answer { { text.release_value(), {} }, *next_ref };
+    auto line_count = answer.part.text.is_empty() ? 0 : answer.part.text.bytes_as_string_view().count('\n') + 1;
+    if (auto frames = object.get_array("frames"sv); frames.has_value()) {
+        for (auto const& value : frames->values()) {
+            if (answer.part.frames.size() == maximum_outline_frames)
+                break;
+            if (!value.is_object())
+                continue;
+            auto const& frame = value.as_object();
+            auto navigable = frame.get_string("navigable"sv).map([](auto const& name) { return hint_navigable_from_name(name); }).value_or({});
+            auto line = frame.get_u64("line"sv);
+            auto depth = frame.get_u64("depth"sv);
+            if (!navigable.has_value() || !line.has_value() || !depth.has_value() || *line >= line_count || *depth > maximum_outline_depth)
+                continue;
+            // NB: A line is one element, and the frames come as their lines do.
+            if (!answer.part.frames.is_empty() && *line <= answer.part.frames.last().line)
+                continue;
+            answer.part.frames.append({ *navigable, static_cast<size_t>(*line), static_cast<size_t>(*depth), {} });
+        }
+    }
+    return answer;
+}
+
+// Whether the outline has room for the whole part.
+// NB: A part comes before the parts of its frames, so following them ends.
+static bool append_outline_part(StringBuilder& builder, ReadonlySpan<OutlinePart> parts, size_t index, size_t depth)
+{
+    auto const& part = parts[index];
+    if (part.text.is_empty())
+        return true;
+    size_t line_number = 0;
+    size_t frame_index = 0;
+    for (auto line : part.text.bytes_as_string_view().split_view('\n', SplitBehavior::KeepEmpty)) {
+        if (builder.length() + depth * 2 + line.length() >= maximum_outline_bytes)
+            return false;
+        if (!builder.is_empty())
+            builder.append('\n');
+        builder.append_repeated(' ', depth * 2);
+        builder.append(line);
+        for (; frame_index < part.frames.size() && part.frames[frame_index].line <= line_number; ++frame_index) {
+            auto const& frame = part.frames[frame_index];
+            if (frame.line != line_number || !frame.part.has_value() || *frame.part <= index || *frame.part >= parts.size())
+                continue;
+            if (!append_outline_part(builder, parts, *frame.part, depth + frame.depth))
+                return false;
+        }
+        ++line_number;
+    }
+    return true;
+}
+
+String assemble_outline(ReadonlySpan<OutlinePart> parts)
+{
+    StringBuilder builder;
+    if (!parts.is_empty())
+        (void)append_outline_part(builder, parts, 0, 0);
+    return MUST(builder.to_string());
+}
+
+OutlinePiece piece_of_outline(StringView outline, u64 offset, u64 limit)
+{
+    auto total = outline.length();
+    auto is_in_a_code_point = [&](size_t at) { return at < total && (static_cast<u8>(outline[at]) & 0xc0) == 0x80; };
+    auto begin = static_cast<size_t>(min<u64>(offset, total));
+    while (is_in_a_code_point(begin))
+        ++begin;
+    auto end = total - begin <= limit ? total : begin + static_cast<size_t>(limit);
+    Optional<u64> next;
+    if (end < total) {
+        // The text ends with a whole line, unless one line alone is longer.
+        if (auto line_end = outline.substring_view(begin, end - begin + 1).find_last('\n'); line_end.has_value()) {
+            end = begin + *line_end;
+            next = end + 1;
+        } else {
+            while (end > begin && is_in_a_code_point(end))
+                --end;
+            // NB: A limit below the length of a code point gives that code point all the same.
+            if (end == begin) {
+                ++end;
+                while (is_in_a_code_point(end))
+                    ++end;
+            }
+            next = end;
+        }
+    }
+    return { outline.substring_view(begin, end - begin), next };
+}
+
 }

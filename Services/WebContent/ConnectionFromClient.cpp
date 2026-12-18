@@ -2223,7 +2223,7 @@ void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, 
     });
 }
 
-void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Optional<u64> ref, Utf16String text)
+void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Optional<u64> ref, Utf16String text, Optional<Web::HTML::CrossProcessId> frame, Vector<Web::HTML::CrossProcessId> hidden_frames)
 {
     // NB: The tasks that the keys of a press queued, such as the navigation of a form that they sent, run before this
     //     one.
@@ -2239,15 +2239,22 @@ void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, S
     }
 
     auto page = this->page(page_id);
-    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, ref, text) : JsonValue {};
+    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, ref, text, frame, hidden_frames) : JsonValue {};
     async_did_act_on_element(page_id, request_id, move(result));
 }
 
-void ConnectionFromClient::outline_page(Web::PageId page_id, u64 request_id, Optional<Utf16String> selector, Optional<u64> ref, u64 first_new_ref, u64 offset, u64 limit)
+void ConnectionFromClient::outline_page(Web::PageId page_id, u64 request_id, Optional<Utf16String> selector, Optional<u64> ref, Optional<Web::HTML::CrossProcessId> frame, Vector<Web::HTML::CrossProcessId> hidden_frames, u64 first_new_ref)
 {
     auto page = this->page(page_id);
-    auto result = page.has_value() ? PageOutline::outline(page->page(), selector, ref, first_new_ref, offset, limit) : JsonValue {};
+    auto result = page.has_value() ? PageOutline::outline(page->page(), selector, ref, frame, hidden_frames, first_new_ref) : JsonValue {};
     async_did_act_on_element(page_id, request_id, move(result));
+}
+
+void ConnectionFromClient::take_element_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !PageElements::take_screenshot(page->page(), request_id, node_id))
+        async_did_cancel_screenshot(page_id, request_id);
 }
 
 void ConnectionFromClient::get_document_source(Web::PageId page_id, u64 request_id, u64 maximum_bytes)

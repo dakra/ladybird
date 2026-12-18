@@ -920,6 +920,128 @@ TEST_CASE(snapshot_requests_have_a_part_of_the_outline)
         EXPECT(element_request_of("request_snapshot"sv, message).is_error());
 }
 
+static OutlineAnswer outline_answer(StringView json)
+{
+    return MUST(parse_outline_answer(MUST(JsonValue::from_string(json)).as_object()));
+}
+
+static OutlinePart::Frame outline_frame(StringView navigable, size_t line, size_t depth, Optional<size_t> part)
+{
+    return { hint_navigable_from_name(navigable).value(), line, depth, part };
+}
+
+TEST_CASE(outline_answers_are_checked)
+{
+    EXPECT(parse_outline_answer(JsonObject {}).is_error());
+    for (auto json : { R"({"text":"a"})"sv, R"({"next_ref":1})"sv, R"({"text":7,"next_ref":1})"sv, R"({"text":"a","next_ref":"1"})"sv })
+        EXPECT(parse_outline_answer(MUST(JsonValue::from_string(json)).as_object()).is_error());
+
+    auto empty = outline_answer(R"({"text":"","next_ref":4,"frames":[{"navigable":"3:4","line":0,"depth":1}]})"sv);
+    EXPECT(empty.part.text.is_empty());
+    EXPECT(empty.part.frames.is_empty());
+    EXPECT_EQ(empty.next_ref, 4u);
+    EXPECT(outline_answer(R"({"text":"a","next_ref":1,"frames":7})"sv).part.frames.is_empty());
+
+    // A frame names a navigable, a line of the text and how far in what is below that line is, and comes after the
+    // frame before it.
+    auto answer = outline_answer(R"~({"text":"a\n  iframe\nb","next_ref":9,"frames":[
+        {"navigable":"3:4","line":1,"depth":2},
+        {"navigable":"3:5","line":3,"depth":1},
+        {"navigable":"bad","line":0,"depth":1},
+        {"navigable":"3:6","line":0},
+        {"navigable":"3:7","depth":1},
+        {"navigable":"3:8","line":0,"depth":4097},
+        {"navigable":"3:9","line":-1,"depth":1},
+        {"line":0,"depth":1},
+        7,
+        {"navigable":"3:10","line":2,"depth":0},
+        {"navigable":"3:11","line":2,"depth":1},
+        {"navigable":"3:12","line":0,"depth":1}
+    ]})~"sv);
+    EXPECT_EQ(answer.part.text, "a\n  iframe\nb"_string);
+    EXPECT_EQ(answer.next_ref, 9u);
+    VERIFY(answer.part.frames.size() == 2);
+    EXPECT_EQ(answer.part.frames[0].navigable.namespace_id, 3u);
+    EXPECT_EQ(answer.part.frames[0].navigable.local_id, 4u);
+    EXPECT_EQ(answer.part.frames[0].line, 1u);
+    EXPECT_EQ(answer.part.frames[0].depth, 2u);
+    EXPECT(!answer.part.frames[0].part.has_value());
+    EXPECT_EQ(answer.part.frames[1].navigable.local_id, 10u);
+    EXPECT_EQ(answer.part.frames[1].line, 2u);
+    EXPECT_EQ(answer.part.frames[1].depth, 0u);
+
+    // One part has no more frames than maximum_outline_frames.
+    StringBuilder many;
+    many.append(R"({"next_ref":1,"text":"a)"sv);
+    for (size_t i = 0; i < maximum_outline_frames + 5; ++i)
+        many.append("\\na"sv);
+    many.append(R"(","frames":[)"sv);
+    for (size_t i = 0; i < maximum_outline_frames + 5; ++i)
+        many.appendff("{}{{\"navigable\":\"1:{}\",\"line\":{},\"depth\":1}}", i == 0 ? ""sv : ","sv, i, i);
+    many.append("]}"sv);
+    EXPECT_EQ(outline_answer(many.string_view()).part.frames.size(), maximum_outline_frames);
+}
+
+TEST_CASE(outlines_have_the_part_of_a_frame_below_its_line)
+{
+    EXPECT_EQ(assemble_outline({}), ""_string);
+
+    Vector<OutlinePart> parts;
+    parts.append({ "a\n  iframe ref=e2\nb\niframe ref=e3"_string, { outline_frame("1:2"sv, 1, 2, 1), outline_frame("1:3"sv, 3, 1, 2) } });
+    parts.append({ "c\n  iframe ref=e5"_string, { outline_frame("1:4"sv, 1, 2, 3) } });
+    parts.append({ "d\n  e"_string, {} });
+    parts.append({ "f"_string, {} });
+    EXPECT_EQ(assemble_outline(parts), "a\n  iframe ref=e2\n    c\n      iframe ref=e5\n        f\nb\niframe ref=e3\n  d\n    e"_string);
+
+    // A frame has nothing below it without a part, with an empty one, and with one that is not after its own.
+    Vector<OutlinePart> without;
+    without.append({ "iframe ref=e1\niframe ref=e2\niframe ref=e3\niframe ref=e4"_string, { outline_frame("1:2"sv, 0, 1, {}), outline_frame("1:3"sv, 1, 1, 1), outline_frame("1:4"sv, 2, 1, 0), outline_frame("1:5"sv, 3, 1, 7) } });
+    without.append({ String {}, {} });
+    EXPECT_EQ(assemble_outline(without), without[0].text);
+
+    Vector<OutlinePart> empty;
+    empty.append({ String {}, {} });
+    EXPECT_EQ(assemble_outline(empty), ""_string);
+}
+
+TEST_CASE(pieces_of_an_outline_end_with_a_line)
+{
+    auto outline = "one\ntwo\nthree"sv;
+    auto whole = piece_of_outline(outline, 0, outline.length());
+    EXPECT_EQ(whole.text, outline);
+    EXPECT(!whole.next.has_value());
+
+    for (u64 limit : { 7, 8, 12 }) {
+        auto piece = piece_of_outline(outline, 0, limit);
+        EXPECT_EQ(piece.text, "one\ntwo"sv);
+        EXPECT_EQ(piece.next, Optional<u64> { 8 });
+    }
+    auto first = piece_of_outline(outline, 0, 5);
+    EXPECT_EQ(first.text, "one"sv);
+    EXPECT_EQ(first.next, Optional<u64> { 4 });
+    auto rest = piece_of_outline(outline, 8, 100);
+    EXPECT_EQ(rest.text, "three"sv);
+    EXPECT(!rest.next.has_value());
+    auto beyond = piece_of_outline(outline, 99, 5);
+    EXPECT(beyond.text.is_empty());
+    EXPECT(!beyond.next.has_value());
+
+    // A line that is longer than the limit is cut between two characters, and no character is.
+    auto line = "gr\xc3\xb6\xc3\x9f"
+                "er"sv;
+    auto cut = piece_of_outline(line, 0, 3);
+    EXPECT_EQ(cut.text, "gr"sv);
+    EXPECT_EQ(cut.next, Optional<u64> { 2 });
+    auto character = piece_of_outline(line, 2, 1);
+    EXPECT_EQ(character.text, "\xc3\xb6"sv);
+    EXPECT_EQ(character.next, Optional<u64> { 4 });
+    // An offset in a character is that of the next one.
+    auto inside = piece_of_outline(line, 3, 100);
+    EXPECT_EQ(inside.text, "\xc3\x9f"
+                           "er"sv);
+    EXPECT(!inside.next.has_value());
+}
+
 TEST_CASE(evals_with_args_call_the_source)
 {
     EXPECT_EQ(MUST(eval_of(R"({"source":"f","args":[]})"sv)).source, "(f\n)()"_string);

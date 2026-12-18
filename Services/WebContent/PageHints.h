@@ -9,6 +9,9 @@
 #include <AK/Function.h>
 #include <AK/JsonValue.h>
 #include <AK/String.h>
+#include <AK/Vector.h>
+#include <LibGC/Ptr.h>
+#include <LibGC/Root.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -42,9 +45,26 @@ void cancel_click(Web::Page&, u64 request_id);
 // The boxes of an element, in its document's viewport. An element with `display: contents` has none of its own, and
 // shows as the boxes of its children.
 Vector<Web::CSSPixelRect> client_rects_of(Web::DOM::Element&);
-// A point of the element in the viewport of the page's top-level document where a mouse event would hit it, if the
-// element is in that document and shows there.
-Optional<Web::CSSPixelPoint> hit_point_in_top_level_viewport(Web::Page&, Web::DOM::Element&);
+// The local roots of the page in this process. The documents that the process hosts for the page are those of the roots
+// and of their frames in this process.
+Vector<GC::Root<Web::HTML::LocalNavigable>> local_roots(Web::Page&);
+// A point of the element where a mouse event would hit it, in the viewport of the local root that its document is in,
+// if the element shows there.
+struct PointInRoot {
+    Web::CSSPixelPoint point;
+    GC::Ref<Web::HTML::LocalNavigable> root;
+};
+Optional<PointInRoot> hit_point_in_local_root(Web::Page&, Web::DOM::Element&);
+// What holds the boxes of the element, in the viewport of the local root that its document is in.
+struct RectInRoot {
+    Web::CSSPixelRect rect;
+    GC::Ref<Web::HTML::LocalNavigable> root;
+};
+Optional<RectInRoot> rect_in_local_root(Web::DOM::Element&);
+// A local root as the UI process names it: null for the page's traversable.
+JsonValue name_of_root(Web::Page&, Web::HTML::LocalNavigable&);
+// A navigable as the UI process names it.
+String name_of_navigable(Web::HTML::CrossProcessId);
 // Whether the element takes typed text: a mutable textarea, a mutable input of a type with selectable text, or an
 // editing host.
 bool is_text_field(Web::DOM::Element const&);

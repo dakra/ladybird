@@ -11,14 +11,17 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/RustFFI.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/Page/Screenshot.h>
 #include <WebContent/PageElements.h>
 #include <WebContent/PageHints.h>
 
@@ -31,12 +34,24 @@ static JsonObject answer(StringView status)
     return answer;
 }
 
-// An element shows when it has a box that is not empty, and is not hidden by `visibility`.
+// The frame that the document of an element is in, when that is one of this process.
+static GC::Ptr<Web::HTML::NavigableContainer> frame_around(Web::DOM::Element const& element)
+{
+    auto navigable = element.document().navigable();
+    return navigable ? navigable->container() : nullptr;
+}
+
+// An element shows when it has a box that is not empty, and is not hidden by `visibility`. One in a frame shows when
+// the frame does too.
 static bool shows(Web::DOM::Element& element)
 {
-    if (!element.check_visibility({ .visibility_property = true }))
-        return false;
-    return any_of(PageHints::client_rects_of(element), [](auto const& rect) { return !rect.is_empty(); });
+    for (GC::Ptr<Web::DOM::Element> shown = element; shown; shown = frame_around(*shown)) {
+        if (!shown->check_visibility({ .visibility_property = true }))
+            return false;
+        if (!any_of(PageHints::client_rects_of(*shown), [](auto const& rect) { return !rect.is_empty(); }))
+            return false;
+    }
+    return true;
 }
 
 static bool is_read_only_text_field(Web::DOM::Element const& element)
@@ -58,7 +73,8 @@ static void focus(Web::DOM::Element& element)
 static bool has_focus(Web::Page& page, Web::DOM::Element const& element)
 {
     auto const& document = element.document();
-    return document.focused_area().ptr() == &element && page.local_traversable()->active_document().ptr() == &document;
+    auto navigable = document.navigable();
+    return document.focused_area().ptr() == &element && navigable && page.focused_navigable().ptr() == navigable.ptr();
 }
 
 static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String const& text)
@@ -75,17 +91,15 @@ static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String c
     focus(element);
     if (!has_focus(page, element))
         return answer("unfocused"sv);
-    auto& traversable = *page.local_traversable();
-    traversable.select_all();
-    traversable.event_handler().insert_typed_text(text);
+    auto& navigable = *element.document().navigable();
+    navigable.select_all();
+    navigable.event_handler().insert_typed_text(text);
     page.client().page_did_change_input_method_context();
     return answer("done"sv);
 }
 
-// The refs that the outlines of a page gave the elements of its top-level document.
+// The refs that the outlines of a page gave the elements of the documents that this process hosts for it.
 struct Refs {
-    // The document whose elements have them.
-    i64 document { 0 };
     HashMap<i64, u64> of_elements;
     HashMap<u64, i64> elements;
     // The least ref that the page has yet to give.
@@ -103,33 +117,28 @@ static HashMap<Web::PageId, Refs>& refs_of_pages()
 }
 
 // NB: The refs of a document that the page no longer shows name nothing.
-static Refs& refs_of(Web::Page& page, Web::DOM::Document const& document)
-{
-    auto& refs = refs_of_pages().ensure(page.client().id());
-    if (auto id = document.unique_id().value(); refs.document != id) {
-        refs.document = id;
-        refs.of_elements.clear();
-        refs.elements.clear();
-        refs.sweep_at = Refs::refs_before_first_sweep;
-    }
-    return refs;
-}
-
-static GC::Ptr<Web::DOM::Element> element_with_id(Web::DOM::Document const& document, i64 id)
+static GC::Ptr<Web::DOM::Element> element_with_id(Web::Page& page, i64 id)
 {
     auto* element = as_if<Web::DOM::Element>(Web::DOM::Node::from_unique_id(Web::UniqueNodeID { id }));
-    if (!element || !element->is_connected() || &element->document() != &document)
+    if (!element || !element->is_connected() || !element->document().is_fully_active() || &element->document().page() != &page)
         return nullptr;
     return element;
 }
 
-GC::Ptr<Web::DOM::Document> document_of(Web::Page& page, StringView& obstacle)
+Optional<StringView> what_holds_up(Web::Page& page)
 {
     // A script that waits does not have the page change under it.
     if (page.has_pending_dialog())
-        obstacle = "dialog"sv;
-    else if (Web::HTML::main_thread_event_loop().execution_paused())
-        obstacle = "paused"sv;
+        return "dialog"sv;
+    if (Web::HTML::main_thread_event_loop().execution_paused())
+        return "paused"sv;
+    return {};
+}
+
+GC::Ptr<Web::DOM::Document> document_of(Web::Page& page, StringView& obstacle)
+{
+    if (auto held_up_by = what_holds_up(page); held_up_by.has_value())
+        obstacle = *held_up_by;
     else if (auto document = page.has_local_traversable() ? page.local_traversable()->active_document() : nullptr)
         return document;
     else
@@ -137,32 +146,101 @@ GC::Ptr<Web::DOM::Document> document_of(Web::Page& page, StringView& obstacle)
     return nullptr;
 }
 
-Found find(Web::Page& page, Utf16String const& selector, Optional<u64> ref)
+// Calls the callback with each frame of the document, and of the documents of its frames in this process, that has a
+// document, which this process hosts or another one.
+static void for_each_frame_of(Web::DOM::Document& document, Function<void(Web::HTML::NavigableContainer&)> const& callback)
 {
-    StringView obstacle;
-    auto document = document_of(page, obstacle);
-    if (!document)
-        return { nullptr, obstacle };
+    Vector<GC::Root<Web::HTML::NavigableContainer>> frames;
+    document.for_each_shadow_including_inclusive_descendant([&](Web::DOM::Node& node) {
+        auto* container = as_if<Web::HTML::NavigableContainer>(node);
+        if (container && container->content_navigable())
+            frames.append(GC::make_root(*container));
+        return Web::TraversalDecision::Continue;
+    });
+    for (auto& frame : frames) {
+        callback(*frame);
+        auto* navigable = as_if<Web::HTML::LocalNavigable>(frame->content_navigable().ptr());
+        if (auto frame_document = navigable ? navigable->active_document() : nullptr)
+            for_each_frame_of(*frame_document, callback);
+    }
+}
+
+// Tells the UI process where the frame is, which the process that hosts the frame's document learns from it.
+static void place(Web::HTML::NavigableContainer& frame)
+{
+    // NB: A page that is not shown has no rendering update, which tells where its frames are.
+    for (GC::Ptr<Web::DOM::Element> around = frame; around; around = frame_around(*around))
+        around->document().update_layout(Web::DOM::UpdateLayoutReason::Debugging);
+    Web::Layout::ForcedReadScope read { frame.document() };
+    frame.report_content_navigable_viewport_rect(read);
+}
+
+// Adds the trees of a document that a selector is looked up in, in the order in which they are searched: the document,
+// its shadow trees, and then those of the documents of its frames in this process. What is inside a form control is in
+// none of them.
+static void add_trees_of(Web::DOM::Document& document, Vector<GC::Root<Web::DOM::ParentNode>>& trees)
+{
+    trees.append(GC::make_root<Web::DOM::ParentNode>(document));
+    Vector<GC::Root<Web::DOM::Document>> documents_of_frames;
+    document.for_each_shadow_including_inclusive_descendant([&](Web::DOM::Node& node) {
+        if (auto* shadow_root = as_if<Web::DOM::ShadowRoot>(node)) {
+            if (shadow_root->is_user_agent_internal())
+                return Web::TraversalDecision::SkipChildrenAndContinue;
+            trees.append(GC::make_root<Web::DOM::ParentNode>(*shadow_root));
+        } else if (auto* container = as_if<Web::HTML::NavigableContainer>(node)) {
+            auto* navigable = as_if<Web::HTML::LocalNavigable>(container->content_navigable().ptr());
+            if (auto frame_document = navigable ? navigable->active_document() : nullptr)
+                documents_of_frames.append(GC::make_root(*frame_document));
+        }
+        return Web::TraversalDecision::Continue;
+    });
+    for (auto& frame_document : documents_of_frames)
+        add_trees_of(*frame_document, trees);
+}
+
+Found find(Web::Page& page, Utf16String const& selector, Optional<u64> ref, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames)
+{
+    if (auto held_up_by = what_holds_up(page); held_up_by.has_value())
+        return { nullptr, *held_up_by };
 
     if (ref.has_value()) {
-        auto id = refs_of(page, *document).elements.get(*ref);
-        auto element = id.has_value() ? element_with_id(*document, *id) : nullptr;
+        auto id = refs_of_pages().ensure(page.client().id()).elements.get(*ref);
+        auto element = id.has_value() ? element_with_id(page, *id) : nullptr;
         if (!element)
             return { nullptr, "stale"sv };
-        if (!shows(*element))
+        auto navigable = element->document().navigable();
+        if (!shows(*element) || !navigable || hidden_frames.contains_slow(navigable->local_root()->id()))
             return { nullptr, "hidden"sv };
         return { element };
     }
 
-    auto matches = document->query_selector_all(selector);
-    if (matches.is_error())
-        return { nullptr, "bad_selector"sv };
-    for (u32 index = 0; index < matches.value()->length(); ++index) {
-        auto* match = as_if<Web::DOM::Element>(const_cast<Web::DOM::Node&>(*matches.value()->item(index)));
-        if (match && shows(*match))
-            return { match };
+    // NB: What is in a frame that does not show matches, and does not show.
+    Vector<GC::Root<Web::DOM::ParentNode>> trees;
+    Optional<size_t> first_hidden_tree;
+    auto add_trees_of_roots = [&](bool hidden) {
+        for (auto& root : PageHints::local_roots(page)) {
+            auto document = root->active_document();
+            if (document && hidden_frames.contains_slow(root->id()) == hidden)
+                add_trees_of(*document, trees);
+        }
+    };
+    add_trees_of_roots(false);
+    first_hidden_tree = trees.size();
+    add_trees_of_roots(true);
+
+    auto has_a_match = false;
+    for (size_t place = 0; place < trees.size(); ++place) {
+        auto matches = trees[place]->query_selector_all(selector);
+        if (matches.is_error())
+            return { nullptr, "bad_selector"sv };
+        has_a_match |= matches.value()->length() != 0;
+        for (u32 index = 0; place < *first_hidden_tree && index < matches.value()->length(); ++index) {
+            auto* match = as_if<Web::DOM::Element>(const_cast<Web::DOM::Node&>(*matches.value()->item(index)));
+            if (match && shows(*match))
+                return { match };
+        }
     }
-    return { nullptr, matches.value()->length() == 0 ? "missing"sv : "hidden"sv };
+    return { nullptr, has_a_match ? "hidden"sv : "missing"sv };
 }
 
 u64 next_ref(Web::Page& page, u64 first_new_ref)
@@ -174,15 +252,14 @@ u64 next_ref(Web::Page& page, u64 first_new_ref)
 
 u64 ref_of(Web::Page& page, Web::DOM::Element const& element, u64 first_new_ref)
 {
-    auto const& document = element.document();
-    auto& refs = refs_of(page, document);
+    auto& refs = refs_of_pages().ensure(page.client().id());
     auto id = element.unique_id().value();
     if (auto ref = refs.of_elements.get(id); ref.has_value())
         return *ref;
 
     if (refs.of_elements.size() >= refs.sweep_at) {
         refs.of_elements.remove_all_matching([&](auto other, auto ref) {
-            if (element_with_id(document, other))
+            if (element_with_id(page, other))
                 return false;
             refs.elements.remove(ref);
             return true;
@@ -202,15 +279,60 @@ void forget(Web::PageId page_id)
     refs_of_pages().remove(page_id);
 }
 
-JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text)
+enum class InLocalRoot : u8 {
+    No,
+    Yes,
+};
+
+// Scrolls the element into view, and each frame of this process that it is in: in the documents of the frames, and in
+// that of their local root if asked to.
+static void scroll_into_view(Web::DOM::Element& element, InLocalRoot in_local_root = InLocalRoot::Yes)
+{
+    for (GC::Ptr<Web::DOM::Element> scrolled = element; scrolled; scrolled = frame_around(*scrolled)) {
+        if (in_local_root == InLocalRoot::No && !frame_around(*scrolled))
+            break;
+        Web::DOM::scroll_element_into_view(*scrolled, Web::Bindings::ScrollBehavior::Instant, Web::Bindings::ScrollLogicalPosition::Center, Web::Bindings::ScrollLogicalPosition::Center, Web::DOM::ScrollIntoViewMode::IfNeeded);
+    }
+}
+
+JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames)
 {
     // A key that goes where the focus is needs a page that takes it.
     if (action == "ready"sv) {
         StringView obstacle;
         return answer(document_of(page, obstacle) ? "done"sv : obstacle);
     }
+    if (action == "show_frame"sv) {
+        auto navigable = frame.has_value() && !what_holds_up(page).has_value() ? page.navigable_with_id(*frame) : nullptr;
+        if (auto container = navigable ? navigable->container() : nullptr) {
+            scroll_into_view(*container);
+            place(*container);
+        }
+        return answer("done"sv);
+    }
+    if (action == "place_frames"sv) {
+        JsonArray hidden;
+        if (!what_holds_up(page).has_value()) {
+            for (auto& root : PageHints::local_roots(page)) {
+                auto document = root->active_document();
+                if (!document)
+                    continue;
+                for_each_frame_of(*document, [&](Web::HTML::NavigableContainer& container) {
+                    if (is<Web::HTML::LocalNavigable>(*container.content_navigable()))
+                        return;
+                    if (shows(container))
+                        place(container);
+                    else
+                        hidden.must_append(PageHints::name_of_navigable(container.content_navigable()->id()));
+                });
+            }
+        }
+        auto placed = answer("done"sv);
+        placed.set("hidden"sv, move(hidden));
+        return placed;
+    }
 
-    auto found = find(page, selector, ref);
+    auto found = find(page, selector, ref, hidden_frames);
     if (!found.element)
         return answer(found.obstacle);
     auto element = found.element;
@@ -220,6 +342,11 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
     if (action == "screenshot"sv) {
         auto found = answer("node"sv);
         found.set("node"sv, element->unique_id().value());
+        if (auto navigable = element->document().navigable()) {
+            auto root = PageHints::name_of_root(page, navigable->local_root());
+            found.set("in_frame"sv, !navigable->is_local_root() || !root.is_null());
+            found.set("navigable"sv, move(root));
+        }
         return found;
     }
     // NB: The pointer can be over an element that is disabled.
@@ -235,25 +362,54 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
     if (action != "click"sv && !is_hover)
         return {};
 
-    auto point = PageHints::hit_point_in_top_level_viewport(page, *element);
+    auto point = PageHints::hit_point_in_local_root(page, *element);
     if (!point.has_value()) {
-        Web::DOM::scroll_element_into_view(*element, Web::Bindings::ScrollBehavior::Instant, Web::Bindings::ScrollLogicalPosition::Center, Web::Bindings::ScrollLogicalPosition::Center, Web::DOM::ScrollIntoViewMode::IfNeeded);
-        point = PageHints::hit_point_in_top_level_viewport(page, *element);
+        scroll_into_view(*element);
+        point = PageHints::hit_point_in_local_root(page, *element);
     }
-    if (!point.has_value())
-        return answer("covered"sv);
-    auto position = page.css_to_device_point(*point);
+    if (!point.has_value()) {
+        // NB: The frame that the local root is in may be out of the view of the document around it, which another
+        //     process hosts, or that process may not have told where the frame is.
+        auto covered = answer("covered"sv);
+        if (auto navigable = element->document().navigable())
+            covered.set("navigable"sv, PageHints::name_of_root(page, navigable->local_root()));
+        return covered;
+    }
+    auto position = page.css_to_device_point(point->point);
     if (is_hover) {
         // NB: A move that the UI process sends waits for the next rendering update, which a page that is not shown
         //     does not get.
-        page.handle_mousemove(position, position, 0, 0);
+        page.handle_mousemove(point->root, position, position, 0, 0, nullptr);
         return answer("done"sv);
     }
     auto click = answer("click"sv);
     click.set("node"sv, element->unique_id().value());
+    click.set("navigable"sv, PageHints::name_of_root(page, point->root));
     click.set("x"sv, position.x().value());
     click.set("y"sv, position.y().value());
     return click;
+}
+
+bool take_screenshot(Web::Page& page, Compositing::ScreenshotRequestId request, Web::UniqueNodeID node)
+{
+    auto element = GC::Ptr { as_if<Web::DOM::Element>(Web::DOM::Node::from_unique_id(node)) };
+    if (!element || !element->is_connected() || !element->document().is_fully_active() || &element->document().page() != &page)
+        return false;
+    // NB: The local root records the whole of its document, and of the document of a frame what the frame shows.
+    scroll_into_view(*element, InLocalRoot::No);
+    auto found = PageHints::rect_in_local_root(*element);
+    if (!found.has_value())
+        return false;
+
+    // The Compositor measures the frame from the corner of the root's viewport, and the root fills its canvas by the
+    // place in its document.
+    auto in_viewport = page.enclosing_device_rect(found->rect).to_type<int>();
+    auto scrolled_by = page.enclosing_device_rect(found->root->viewport_rect()).location().to_type<int>();
+    Gfx::IntSize size { min(in_viewport.width(), Web::maximum_screenshot_dimension), min(in_viewport.height(), Web::maximum_screenshot_dimension) };
+    Web::HTML::PaintConfig paint_config { .canvas_fill_rect = in_viewport.translated(scrolled_by) };
+    // NB: The UI process hears from the Compositor whether the screenshot was taken.
+    found->root->render_screenshot(request, size, paint_config, [](Web::Compositor::ScreenshotResult) { }, in_viewport.location());
+    return true;
 }
 
 }

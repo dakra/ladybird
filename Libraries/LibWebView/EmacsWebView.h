@@ -179,7 +179,50 @@ private:
         u64 question { 0 };
         u64 click { 0 };
         u64 input { 0 };
+        // The page that the keys of a press went to.
+        RefPtr<WebContentPage> input_page {};
         RefPtr<WebContentPage> asked {};
+        // The pages that are yet to be asked in this round of looking for the element, and what was in the way in
+        // those that were: each page that hosts a document of the view is asked, that of the top-level document
+        // first, until one has the element.
+        Vector<NonnullRefPtr<WebContentPage>> pages_to_ask {};
+        // Before the pages are asked, each tells which frames in its documents do not show, of those whose documents
+        // other processes host, and tells those processes where the others are: the pages that are yet to, whether
+        // the page that is asked is one, and the frames that do not show.
+        Vector<NonnullRefPtr<WebContentPage>> pages_to_place_frames {};
+        bool places_frames { false };
+        // The retry timer runs for the page that is asked: when it fires, the page did not answer in time.
+        bool has_grace { false };
+        // The page is asked whether it has the element, before it is told what to do with it.
+        bool finds { false };
+        HashTable<Web::HTML::CrossProcessId> hidden_frames {};
+        String obstacle_of_round {};
+        // The pages that guard the click: the one that has the element, which was asked, and those of the documents
+        // around the frame that the element is in.
+        Vector<NonnullRefPtr<WebContentPage>> guards {};
+        // The frames around the element that other processes host and that are yet to be scrolled into view, the
+        // outermost first, each with the page of the document around it. A page that has the element in such a frame
+        // knows where the frame is once they have, and is asked again then.
+        struct FrameToShow {
+            NonnullRefPtr<WebContentPage> around;
+            Web::HTML::CrossProcessId frame;
+        };
+        Vector<FrameToShow> frames_to_show {};
+        RefPtr<WebContentPage> page_with_element {};
+        bool has_shown_frames { false };
+        // The least ref that the page that is asked for an outline may give.
+        u64 first_new_ref { 0 };
+        // The outline of a request_snapshot from its first part on, while the pages that host the documents of its
+        // frames are asked for theirs: the frame that is asked for, the page that gave each part, and the frames that
+        // were asked for.
+        struct Outline {
+            Vector<EmacsProtocol::OutlinePart> parts;
+            Vector<NonnullRefPtr<WebContentPage>> hosts;
+            HashTable<Web::HTML::CrossProcessId> asked_for;
+            size_t part { 0 };
+            size_t frame { 0 };
+        };
+        Optional<Outline> outline {};
         // The loads the view had begun when the click or other input was sent: the load of a document that had begun
         // by then is not waited for. With none, any load is.
         Optional<u64> loads_before {};
@@ -316,21 +359,56 @@ private:
     void drop_requests_from(Optional<u64> control_connection);
     void handle_element_request(StringView type, JsonObject const&);
     u64 add_element_request(JsonValue request, StringView type, EmacsProtocol::ElementRequest, Optional<ByteString> path);
+    // Begins a round of looking for the element, or looks at what the message waits for.
     void ask_about_element(u64 id);
+    void ask_next_page_about_element(u64 id);
+    // What the retry timer of a request does.
+    void retry_element_request(u64 id);
+    // The frames whose documents the page hosts and in which nothing shows: those that the pages told of, and the
+    // frames in them.
+    Vector<Web::HTML::CrossProcessId> hidden_frames_of(ElementRequest const&, WebContentPage const&) const;
+    // The pages that host the documents of the view, that of the top-level document first.
+    Vector<NonnullRefPtr<WebContentPage>> pages_with_documents() const;
+    bool hosts_a_document(WebContentPage const&) const;
+    // Sends the page the question of the request: whether it has the element, or what to do with it.
+    void act_on_element_of(ElementRequest const&, WebContentPage&);
+    void show_next_frame(u64 id);
+    void ask_for_next_frame_of_outline(u64 id);
+    void finish_outline(u64 id);
     static String element_error(ElementRequest const&, StringView obstacle);
     bool load_is_under_way(Optional<u64> loads_before = {}) const;
     Optional<u64> dialog_that_holds_the_page_up() const;
     Optional<String> download_under_way(ElementRequest const&) const;
-    void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
+    // NB: A page that did not answer in time is taken to have answered with nothing.
+    void did_act_on_element(WebContentPage&, u64 question, JsonValue const&, bool in_time = true);
     void element_request_timed_out(u64 id);
     // Sends the error, or else the answer, which is a done when none is given. A status goes into the answer.
     void finish_element_request(u64 id, Optional<String> error, Optional<u16> status = {}, Optional<JsonObject> answer = {});
     void fail_element_requests(StringView text);
+    // A click that a page prepared at a point of a local root that it hosts: where it is in the viewport, and what
+    // guards it, which is the page for its element and each page of a document around the root for the frame that the
+    // click goes on into.
+    struct ClickGuard {
+        NonnullRefPtr<WebContentPage> page;
+        Optional<Web::UniqueNodeID> element;
+        Optional<Web::HTML::CrossProcessId> frame;
+        Optional<Web::HTML::CrossProcessId> root;
+    };
+    struct PreparedClick {
+        Gfx::IntPoint position;
+        Vector<ClickGuard> guards;
+    };
+    // NB: None for an answer that names a root that the page does not host, or a point out of the viewport.
+    Optional<PreparedClick> prepared_click(WebContentPage&, JsonObject const& answer, Web::UniqueNodeID element) const;
     // Clicks the primary button at the point in the viewport, once the guards of the click know its events.
     void click_guarded(Gfx::IntPoint, Function<void(Vector<u64> event_ids)> const& guard);
     void handle_screenshot(JsonObject const&);
     // The view renders while a screenshot is pending, also when it is hidden.
     void set_pending_screenshot(PendingScreenshot);
+    // Asks the Compositor for a screenshot that the page, which hosts a document of the view, is then sent the request
+    // for, and that did_take_screenshot() is called with.
+    Compositing::ScreenshotRequestId request_screenshot_of(WebContentPage&);
+    void did_take_screenshot(Gfx::ShareableBitmap const&);
     Optional<PendingScreenshot> take_pending_screenshot();
     void fail_pending_screenshot(StringView text);
     void save_screenshot(PendingScreenshot const&, Gfx::Bitmap const&);
@@ -462,8 +540,12 @@ private:
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
     // The least ref that no snapshot of the view has given an element: a page gives none below it, so that the refs of
-    // the pages that the view has shown are all different.
+    // the pages that the view has shown are all different. A page that is asked for an outline has a run of refs from
+    // there on to itself, and those that it did not give are the next ones again, unless another page was asked
+    // meanwhile.
     u64 m_next_ref { 1 };
+    u64 keep_refs_for_outline(ElementRequest&);
+    void did_give_refs(ElementRequest const&, u64 next_ref);
     // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
     // or none when the page had reported it, with what the page has reported since, and the load after it. The
     // dialog_closed of a control connection that answers the dialog goes on waiting for it.
@@ -471,11 +553,13 @@ private:
         u64 dialog { 0 };
         u64 click { 0 };
         RefPtr<WebContentPage> page;
+        Vector<NonnullRefPtr<WebContentPage>> guards;
         Optional<u64> loads_before;
         bool click_reported { false };
         bool click_missed { false };
-        // The last input event of a press that the dialog holds up.
+        // The last input event of a press that the dialog holds up, and the page that it went to.
         u64 input { 0 };
+        RefPtr<WebContentPage> input_page {};
     };
     Optional<HeldUpWait> m_held_up_wait;
     MonotonicTime m_dialog_opened_at { MonotonicTime::now() };

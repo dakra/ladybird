@@ -7,6 +7,7 @@
 #include <AK/CharacterTypes.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf8View.h>
@@ -18,9 +19,12 @@
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
+#include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <WebContent/PageElements.h>
+#include <WebContent/PageHints.h>
 #include <WebContent/PageOutline.h>
 
 namespace WebContent::PageOutline {
@@ -249,7 +253,7 @@ static void append_states(StringBuilder& builder, NodeData const& node)
     append_if(node.is_invalid, "invalid"sv);
 }
 
-JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Optional<u64> ref, u64 first_new_ref, u64 offset, u64 limit)
+JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Optional<u64> ref, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames, u64 first_new_ref)
 {
     auto answer = [](StringView status) {
         JsonObject answer;
@@ -257,20 +261,61 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
         return answer;
     };
 
-    StringView obstacle;
-    auto document = PageElements::document_of(page, obstacle);
-    if (!document)
-        return answer(obstacle);
+    GC::Ptr<Web::DOM::Document> document;
     GC::Ptr<Web::DOM::Element> root;
-    if (selector.has_value() || ref.has_value()) {
-        auto found = PageElements::find(page, selector.value_or({}), ref);
+    if (frame.has_value()) {
+        if (auto held_up_by = PageElements::what_holds_up(page); held_up_by.has_value())
+            return answer(*held_up_by);
+        auto* navigable = as_if<Web::HTML::LocalNavigable>(page.navigable_with_id(*frame).ptr());
+        document = navigable ? navigable->active_document() : nullptr;
+        if (!document)
+            return answer("missing"sv);
+    } else if (selector.has_value() || ref.has_value()) {
+        auto found = PageElements::find(page, selector.value_or({}), ref, hidden_frames);
         if (!found.element)
             return answer(found.obstacle);
         root = found.element;
+        document = root->document();
+    } else {
+        StringView obstacle;
+        document = PageElements::document_of(page, obstacle);
+        if (!document)
+            return answer(obstacle);
     }
 
     document->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
     auto nodes = document->build_accessibility_node_data();
+    // A link of the page's own document is told without what its URL has in common with the document's.
+    auto is_document_of_page = page.has_local_traversable() && page.local_traversable()->active_document().ptr() == document.ptr();
+    auto nodes_of_page = is_document_of_page ? nodes.size() : 0;
+
+    // The document of a frame in this process is below the node of the frame. A frame that another process hosts is
+    // one line, and the UI process asks that process for what is below it.
+    HashTable<size_t> frames;
+    HashMap<size_t, Web::HTML::CrossProcessId> frames_of_other_processes;
+    for (size_t place = 0; place < nodes.size(); ++place) {
+        auto* container = as_if<Web::HTML::NavigableContainer>(element_of(nodes[place]));
+        auto content = container ? container->content_navigable() : nullptr;
+        if (!content)
+            continue;
+        frames.set(place);
+        auto* local = as_if<Web::HTML::LocalNavigable>(*content);
+        if (!local) {
+            frames_of_other_processes.set(place, content->id());
+            continue;
+        }
+        auto frame_document = local->active_document();
+        if (!frame_document)
+            continue;
+        frame_document->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
+        auto nodes_of_frame = frame_document->build_accessibility_node_data();
+        if (nodes_of_frame.is_empty())
+            continue;
+        nodes_of_frame[0].parent_id = nodes[place].id;
+        nodes[place].child_ids.append(nodes_of_frame[0].id);
+        nodes.extend(move(nodes_of_frame));
+    }
+
     HashMap<i64, size_t> places;
     for (size_t place = 0; place < nodes.size(); ++place)
         places.set(nodes[place].id, place);
@@ -309,11 +354,12 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
             if (auto below = places.get(id); below.has_value() && *below > place && !top_places.contains(*below))
                 append_item(entry.items, entries, nodes, *below);
         }
-        entry.is_passed_over = node.role == "document"sv || (node.role == "generic"sv && node.name.is_empty() && !takes_input(node));
+        auto is_frame = frames.contains(place);
+        entry.is_passed_over = !is_frame && (node.role == "document"sv || (node.role == "generic"sv && node.name.is_empty() && !takes_input(node)));
         auto has_something = !node.name.is_empty() || any_of(entry.items, [&](auto const& item) {
             return item.kind == Item::Kind::Element || (item.kind == Item::Kind::Text && !normalized(nodes[item.node].name).is_empty());
         });
-        entry.has_a_line = !entry.is_passed_over && (has_something || !only_holds_others(node));
+        entry.has_a_line = !entry.is_passed_over && (is_frame || has_something || !only_holds_others(node));
     }
     Vector<Item> top_items;
     for (auto top : tops)
@@ -335,10 +381,13 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
     add_lines(children_from(top_items, nodes), 0);
 
     StringBuilder builder;
+    JsonArray frames_to_ask_for;
+    size_t line_count = 0;
     while (!lines.is_empty()) {
         auto line = lines.take_last();
         if (!builder.is_empty())
             builder.append('\n');
+        ++line_count;
         builder.append_repeated(' ', line.depth * 2);
         if (!line.child.element.has_value()) {
             builder.append("text "sv);
@@ -348,6 +397,13 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
 
         auto const& node = nodes[*line.child.element];
         auto* element = element_of(node);
+        if (auto navigable = frames_of_other_processes.get(*line.child.element); navigable.has_value()) {
+            JsonObject frame_to_ask_for;
+            frame_to_ask_for.set("navigable"sv, PageHints::name_of_navigable(*navigable));
+            frame_to_ask_for.set("line"sv, static_cast<u64>(line_count - 1));
+            frame_to_ask_for.set("depth"sv, static_cast<u64>(line.depth + 1));
+            frames_to_ask_for.must_append(move(frame_to_ask_for));
+        }
         auto children = children_from(entries[*line.child.element].items, nodes);
         auto has_elements = any_of(children, [](auto const& child) { return child.element.has_value(); });
 
@@ -389,7 +445,7 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
             builder.appendff(" level={}", level);
         if (!node.details->url.is_empty()) {
             // NB: A URL that cannot be parsed is the attribute as the page wrote it.
-            auto url = normalized(url_from_document(node.details->url, document_url, origin));
+            auto url = normalized(*line.child.element < nodes_of_page ? url_from_document(node.details->url, document_url, origin) : node.details->url.bytes_as_string_view());
             builder.append(" url="sv);
             append_quoted(builder, url);
         }
@@ -414,37 +470,9 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
         add_lines(move(children), line.depth + 1);
     }
 
-    auto text = builder.string_view();
-    auto total = text.length();
-    auto is_in_a_code_point = [&](size_t at) { return at < total && (static_cast<u8>(text[at]) & 0xc0) == 0x80; };
-    auto begin = static_cast<size_t>(min<u64>(offset, total));
-    while (is_in_a_code_point(begin))
-        ++begin;
-    auto end = total - begin <= limit ? total : begin + static_cast<size_t>(limit);
-    Optional<size_t> next;
-    if (end < total) {
-        // The text ends with a whole line, unless one line alone is longer.
-        if (auto line_end = text.substring_view(begin, end - begin + 1).find_last('\n'); line_end.has_value()) {
-            end = begin + *line_end;
-            next = end + 1;
-        } else {
-            while (end > begin && is_in_a_code_point(end))
-                --end;
-            // NB: A limit below the length of a code point gives that code point all the same.
-            if (end == begin) {
-                ++end;
-                while (is_in_a_code_point(end))
-                    ++end;
-            }
-            next = end;
-        }
-    }
-
     auto outline = answer("outline"sv);
-    outline.set("text"sv, MUST(String::from_utf8(text.substring_view(begin, end - begin))));
-    outline.set("total"sv, static_cast<u64>(total));
-    if (next.has_value())
-        outline.set("next"sv, static_cast<u64>(*next));
+    outline.set("text"sv, MUST(builder.to_string()));
+    outline.set("frames"sv, move(frames_to_ask_for));
     outline.set("next_ref"sv, PageElements::next_ref(page, first_new_ref));
     return outline;
 }
