@@ -98,13 +98,26 @@ constexpr u64 maximum_snapshot_bytes = 16 * MiB;
 // The number of a ref that a snapshot gave an element, as "e12".
 WEBVIEW_API Optional<u64> ref_from(StringView);
 
-// What a click, fill, wait_for or request_snapshot message, or a screenshot of an element, asks for. The element is
-// the one that the selector finds or that the ref names; a wait_for_load and a dialog_closed have neither, and a
-// request_snapshot may have neither.
+// The key of a press message: the one with the name, as a key message names it, or the one that types the character.
+// Return, Tab, Backspace, Escape, Delete and Space have the code point that the client sends with them, and any other
+// key with a name has none.
+struct Key {
+    Web::UIEvents::KeyCode code { Web::UIEvents::KeyCode::Key_Invalid };
+    u32 code_point { 0 };
+};
+
+WEBVIEW_API Optional<Key> key_from(StringView);
+
+// What a click, fill, press, hover, wait_for or request_snapshot message, or a screenshot of an element, asks for. The
+// element is the one that the selector finds or that the ref names; a wait_for_load, a history and a dialog_closed
+// have neither, and a request_snapshot and a press may have neither.
 struct ElementRequest {
     Optional<String> selector {};
     Optional<u64> ref {};
     String text {};
+    // The key of a press, and what is held with it.
+    Key key {};
+    Web::UIEvents::KeyModifier modifiers { Web::UIEvents::KeyModifier::Mod_None };
     // The part of the outline that a request_snapshot asks for.
     u64 offset { 0 };
     u64 limit { default_snapshot_bytes };

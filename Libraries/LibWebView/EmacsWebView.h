@@ -156,6 +156,9 @@ private:
         Optional<String> selector;
         Optional<u64> ref;
         String text;
+        // The key of a press, and what is held with it.
+        EmacsProtocol::Key key {};
+        Web::UIEvents::KeyModifier modifiers { Web::UIEvents::KeyModifier::Mod_None };
         // The part of the outline that a request_snapshot asks for.
         u64 offset { 0 };
         u64 limit { 0 };
@@ -163,12 +166,14 @@ private:
         AK::Duration time;
         RefPtr<Core::Timer> timeout;
         RefPtr<Core::Timer> retry;
-        // The question the page was asked and has yet to answer, or the click it guards.
+        // The question the page was asked and has yet to answer, the click it guards, or the last input event of a
+        // press, until the page has handled it and run the tasks that it queued.
         u64 question { 0 };
         u64 click { 0 };
+        u64 input { 0 };
         RefPtr<WebContentPage> asked {};
-        // The loads the view had begun when the click was sent: the load of a document that had begun by then is not
-        // waited for. With none, any load is.
+        // The loads the view had begun when the click or other input was sent: the load of a document that had begun
+        // by then is not waited for. With none, any load is.
         Optional<u64> loads_before {};
         // What is left to wait for is a load.
         bool awaits_load { false };
@@ -275,6 +280,7 @@ private:
     void set_viewport(JsonObject const&);
     void handle_mouse(JsonObject const&);
     void handle_key(JsonObject const&);
+    void handle_history(JsonObject const&);
     void handle_load(JsonObject const&);
     void handle_find(JsonObject const&);
     void handle_edit(JsonObject const&);
@@ -449,6 +455,8 @@ private:
         Optional<u64> loads_before;
         bool click_reported { false };
         bool click_missed { false };
+        // The last input event of a press that the dialog holds up.
+        u64 input { 0 };
     };
     Optional<HeldUpWait> m_held_up_wait;
     MonotonicTime m_dialog_opened_at { MonotonicTime::now() };

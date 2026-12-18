@@ -39,9 +39,11 @@ u64 next_ref(Web::Page&, u64 first_new_ref);
 
 // Acts on the element that find() finds, for the UI process, which asks again while the answer says what is in the way:
 // what find() tells, "disabled", "read_only", "covered" or "unfocused". The action is that of a message of the Emacs
-// protocol: "wait_for" and "fill" answer "done", "click" answers "click" with the point to click in the device pixels
-// of the viewport and the element as "node", and "screenshot" answers "node". An answer of "bad_selector", "stale",
-// "not_fillable" or "no_option" is final.
+// protocol: "wait_for" and "fill" answer "done", and so do "press" once the element has the focus and "hover" once the
+// pointer is over it; "click" answers "click" with the point to click in the device pixels of the viewport and the
+// element as "node", and "screenshot" answers "node". "ready" is about no element: it answers "done" when nothing
+// holds the page up. An answer of "bad_selector", "stale", "not_fillable" or "no_option" is final. The process answers
+// "settled" itself, once the tasks that were queued when it was asked have run.
 JsonValue act(Web::Page&, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text);
 
 // Forgets a page that is gone.

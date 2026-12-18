@@ -420,6 +420,8 @@ public:
     void enqueue_input_event_bypassing_compositor(Web::InputEvent);
     // The id the next input event the view sends gets.
     u64 next_input_event_id() const { return m_next_input_event_id; }
+    // Whether the page has yet to finish handling the event.
+    bool has_pending_input_event(u64 event_id) const;
     // The page reporting on an event must be the one handling it.
     void did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id);
     void did_forward_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, WebContentPage& endpoint);

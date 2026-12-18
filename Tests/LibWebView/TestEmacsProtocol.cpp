@@ -833,6 +833,66 @@ TEST_CASE(element_requests_have_a_ref_in_place_of_a_selector)
     EXPECT(element_request_of("fill"sv, R"({"ref":"e1"})"sv).is_error());
 }
 
+TEST_CASE(press_requests_have_a_key)
+{
+    auto return_key = key_from("Return"sv).release_value();
+    EXPECT(return_key.code == KeyCode::Key_Return);
+    EXPECT_EQ(return_key.code_point, 10u);
+    EXPECT_EQ(key_from("Tab"sv)->code_point, 9u);
+    EXPECT_EQ(key_from("Backspace"sv)->code_point, 8u);
+    EXPECT_EQ(key_from("Escape"sv)->code_point, 27u);
+    EXPECT_EQ(key_from("Delete"sv)->code_point, 127u);
+    EXPECT_EQ(key_from("Space"sv)->code_point, 32u);
+    EXPECT(key_from("F5"sv)->code == KeyCode::Key_F5);
+    EXPECT_EQ(key_from("F5"sv)->code_point, 0u);
+    EXPECT_EQ(key_from("Left"sv)->code_point, 0u);
+
+    // One character is the key that types it.
+    EXPECT(key_from("a"sv)->code == KeyCode::Key_A);
+    EXPECT_EQ(key_from("a"sv)->code_point, 0x61u);
+    EXPECT(key_from("A"sv)->code == KeyCode::Key_A);
+    EXPECT_EQ(key_from("A"sv)->code_point, 0x41u);
+    EXPECT(key_from("5"sv)->code == KeyCode::Key_5);
+    EXPECT_EQ(key_from("5"sv)->code_point, 0x35u);
+    EXPECT_EQ(key_from("é"sv)->code_point, 0xe9u);
+    EXPECT(key_from("é"sv)->code == KeyCode::Key_Invalid);
+
+    EXPECT_EQ(key_from("€"sv)->code_point, 0x20acu);
+    EXPECT_EQ(key_from("😀"sv)->code_point, 0x1f600u);
+    EXPECT(key_from("\n"sv)->code == KeyCode::Key_Return);
+
+    EXPECT(!key_from(""sv).has_value());
+    EXPECT(!key_from("return"sv).has_value());
+    EXPECT(!key_from("ab"sv).has_value());
+    EXPECT(!key_from("Invalid"sv).has_value());
+    EXPECT(!key_from("\r"sv).has_value());
+    EXPECT(!key_from("\x1b"sv).has_value());
+    EXPECT(!key_from("\xc2\x85"sv).has_value());
+
+    auto press = MUST(element_request_of("press"sv, R"({"key":"Return","modifiers":3,"timeout":250})"sv));
+    EXPECT(!press.selector.has_value());
+    EXPECT(!press.ref.has_value());
+    EXPECT(press.key.code == KeyCode::Key_Return);
+    EXPECT(press.modifiers == (KeyModifier::Mod_Shift | KeyModifier::Mod_Ctrl));
+    EXPECT_EQ(press.timeout.to_milliseconds(), 250);
+    EXPECT_EQ(MUST(element_request_of("press"sv, R"({"key":"a","selector":"#q"})"sv)).selector, "#q"_string);
+    EXPECT_EQ(MUST(element_request_of("press"sv, R"({"key":"a","ref":"e4"})"sv)).ref, 4u);
+    EXPECT(MUST(element_request_of("press"sv, R"({"key":"a","modifiers":"2"})"sv)).modifiers == KeyModifier::Mod_None);
+
+    EXPECT(element_request_of("press"sv, "{}"sv).is_error());
+    EXPECT(element_request_of("press"sv, R"({"key":""})"sv).is_error());
+    EXPECT(element_request_of("press"sv, R"({"key":13})"sv).is_error());
+    EXPECT(element_request_of("press"sv, R"({"key":"NoSuchKey"})"sv).is_error());
+    EXPECT(element_request_of("press"sv, R"({"key":"a","selector":7})"sv).is_error());
+    EXPECT(element_request_of("press"sv, R"({"key":"a","selector":"#q","ref":"e4"})"sv).is_error());
+
+    // The pointer goes over an element, and a step through the history has none.
+    EXPECT_EQ(MUST(element_request_of("hover"sv, R"({"selector":"#menu"})"sv)).selector, "#menu"_string);
+    EXPECT(element_request_of("hover"sv, "{}"sv).is_error());
+    EXPECT_EQ(MUST(element_request_of("history"sv, R"({"delta":-1,"timeout":250})"sv)).timeout.to_milliseconds(), 250);
+    EXPECT(element_request_of("history"sv, R"({"delta":-1,"timeout":"soon"})"sv).is_error());
+}
+
 TEST_CASE(snapshot_requests_have_a_part_of_the_outline)
 {
     auto whole = MUST(element_request_of("request_snapshot"sv, "{}"sv));

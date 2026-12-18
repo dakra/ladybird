@@ -136,15 +136,48 @@ Optional<u64> ref_from(StringView ref)
     return ref.substring_view(1).to_number<u64>(TrimWhitespace::No);
 }
 
+Optional<Key> key_from(StringView name)
+{
+    if (Utf8View characters { name }; characters.length() == 1) {
+        auto code_point = *characters.begin();
+        auto code = Web::UIEvents::code_point_to_key_code(code_point);
+        // NB: A control character that no key types is none.
+        if (code == KeyCode::Key_Invalid && is_unicode_control(code_point))
+            return {};
+        return Key { code, code_point };
+    }
+
+    auto code = key_code_from_name(name);
+    if (!code.has_value() || code == KeyCode::Key_Invalid)
+        return {};
+    switch (*code) {
+    case KeyCode::Key_Return:
+        return Key { *code, '\n' };
+    case KeyCode::Key_Tab:
+        return Key { *code, '\t' };
+    case KeyCode::Key_Backspace:
+        return Key { *code, '\b' };
+    case KeyCode::Key_Escape:
+        return Key { *code, 27 };
+    case KeyCode::Key_Delete:
+        return Key { *code, 127 };
+    case KeyCode::Key_Space:
+        return Key { *code, ' ' };
+    default:
+        return Key { *code, 0 };
+    }
+}
+
 ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& object)
 {
     ElementRequest request;
-    if (type.is_one_of("wait_for_load"sv, "dialog_closed"sv)) {
+    if (type.is_one_of("wait_for_load"sv, "dialog_closed"sv, "history"sv)) {
         request.timeout = TRY(timeout_from(object));
         return request;
     }
 
     auto is_snapshot = type == "request_snapshot"sv;
+    auto needs_no_element = is_snapshot || type == "press"sv;
     if (auto selector = object.get_string("selector"sv); selector.has_value())
         request.selector = *selector;
     if (object.has("ref"sv)) {
@@ -154,9 +187,9 @@ ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& 
             request.ref = ref_from(*ref);
         if (!request.ref.has_value())
             return Error::from_string_literal("a ref is e and a number, as a snapshot gives it");
-    } else if (!request.selector.has_value() && is_snapshot && object.has("selector"sv)) {
+    } else if (!request.selector.has_value() && needs_no_element && object.has("selector"sv)) {
         return Error::from_string_literal("the selector is not a string");
-    } else if (!request.selector.has_value() && !is_snapshot) {
+    } else if (!request.selector.has_value() && !needs_no_element) {
         return Error::from_string_literal("a selector or a ref is needed");
     }
 
@@ -165,6 +198,16 @@ ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& 
         if (!text.has_value())
             return Error::from_string_literal("fill needs a text");
         request.text = text.release_value();
+    }
+    if (type == "press"sv) {
+        auto name = object.get_string("key"sv);
+        if (!name.has_value() || name->is_empty())
+            return Error::from_string_literal("press needs a key");
+        auto key = key_from(*name);
+        if (!key.has_value())
+            return Error::from_string_literal("the key of a press is the name of a key, such as Return, or one character");
+        request.key = *key;
+        request.modifiers = modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
     }
     if (is_snapshot) {
         auto offset = object.get_u64("offset"sv);

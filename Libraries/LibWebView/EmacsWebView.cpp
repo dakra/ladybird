@@ -1218,14 +1218,29 @@ void EmacsWebView::handle_frame_ack(JsonObject const& ack)
 
 void EmacsWebView::set_viewport(JsonObject const& object)
 {
+    // The client sizes the views that it shows, to the windows of its user.
+    auto request = echoed(object, "request"sv);
+    if (EmacsServer::control_connection_of(request).has_value() && is_visible_to_client()) {
+        send_error("the client shows the view and gives it its size"sv, move(request));
+        return;
+    }
     auto viewport = viewport_from(object, { m_viewport_size, m_device_pixel_ratio }, m_server.viewport_area_left_for(this));
     if (viewport.is_error()) {
-        send_error(viewport.error().string_literal());
+        send_error(viewport.error().string_literal(), move(request));
         return;
     }
     m_device_pixel_ratio = viewport.value().device_pixel_ratio;
     reset_viewport_size(viewport.value().size);
     m_frame_needs_full = true;
+    if (!EmacsServer::control_connection_of(request).has_value())
+        return;
+    // The answer has the size that the view took, which can be less than was asked for.
+    auto done = message("done"sv);
+    done.set("request"sv, move(request));
+    done.set("width"sv, m_viewport_size.width().value());
+    done.set("height"sv, m_viewport_size.height().value());
+    done.set("dpr"sv, m_device_pixel_ratio);
+    send(done);
 }
 
 void EmacsWebView::handle_message(StringView type, JsonObject const& object)
@@ -1266,11 +1281,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         stop_loading();
         confirm_command(object);
     } else if (type == "history"sv) {
-        auto delta = integer(object, "delta"sv);
-        if (delta < -maximum_history_delta || delta > maximum_history_delta)
-            send_error("history delta is out of range"sv);
-        else if (delta != 0)
-            traverse_the_history_by_delta(delta);
+        handle_history(object);
     } else if (type == "zoom"sv) {
         auto operation = object.get_string("op"sv).value_or({});
         if (operation == "in"sv)
@@ -1300,7 +1311,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
         handle_eval(object);
     } else if (type == "complete"sv) {
         handle_complete(object);
-    } else if (type.is_one_of("click"sv, "fill"sv, "wait_for"sv, "wait_for_load"sv, "request_snapshot"sv)) {
+    } else if (type.is_one_of("click"sv, "fill"sv, "press"sv, "hover"sv, "wait_for"sv, "wait_for_load"sv, "request_snapshot"sv)) {
         handle_element_request(type, object);
     } else if (type == "set_console"sv) {
         m_console_enabled = object.get_bool("enabled"sv).value_or(false);
@@ -1415,6 +1426,21 @@ void EmacsWebView::handle_mouse(JsonObject const& object)
     }
 }
 
+static Web::KeyEvent key_event(Web::KeyEvent::Type type, KeyCode key, u32 code_point, KeyModifier modifiers, bool repeat = false)
+{
+    auto is_down = type == Web::KeyEvent::Type::KeyDown;
+    auto is_shortcut = (modifiers & (KeyModifier::Mod_Ctrl | KeyModifier::Mod_Super)) != 0;
+
+    Web::KeyEvent event {};
+    event.type = type;
+    event.key = key;
+    event.modifiers = modifiers;
+    event.code_point = code_point;
+    event.repeat = is_down && repeat;
+    event.should_insert_text = is_down && code_point != 0 && !is_shortcut;
+    return event;
+}
+
 void EmacsWebView::handle_key(JsonObject const& object)
 {
     auto kind = object.get_string("kind"sv).value_or({});
@@ -1442,16 +1468,47 @@ void EmacsWebView::handle_key(JsonObject const& object)
         code_point = static_cast<u32>(*requested);
     }
 
-    Web::KeyEvent event {};
-    event.type = is_down ? Web::KeyEvent::Type::KeyDown : Web::KeyEvent::Type::KeyUp;
-    event.key = key;
-    event.modifiers = EmacsProtocol::modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
-    event.code_point = code_point;
-    event.repeat = is_down && object.get_bool("repeat"sv).value_or(false);
+    auto modifiers = EmacsProtocol::modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
+    enqueue_input_event(key_event(is_down ? Web::KeyEvent::Type::KeyDown : Web::KeyEvent::Type::KeyUp, key, code_point, modifiers, object.get_bool("repeat"sv).value_or(false)));
+}
 
-    auto is_shortcut = (event.modifiers & (KeyModifier::Mod_Ctrl | KeyModifier::Mod_Super)) != 0;
-    event.should_insert_text = is_down && event.code_point != 0 && !is_shortcut;
-    enqueue_input_event(move(event));
+// A step with a request is answered once the page that it leads to is there, as a click is.
+void EmacsWebView::handle_history(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    auto delta = integer(object, "delta"sv);
+    if (delta < -maximum_history_delta || delta > maximum_history_delta) {
+        send_error("history delta is out of range"sv, move(request));
+        return;
+    }
+    if (request.is_null()) {
+        if (delta != 0)
+            traverse_the_history_by_delta(delta);
+        return;
+    }
+    if (delta == 0) {
+        send_error("history needs a delta that is not 0"sv, move(request));
+        return;
+    }
+    auto wait = EmacsProtocol::element_request_from("history"sv, object);
+    if (wait.is_error()) {
+        send_error(wait.error().string_literal(), move(request));
+        return;
+    }
+    auto const& history = traversable().session_history();
+    auto steps = history.used_steps();
+    auto step = static_cast<i64>(steps.find_first_index(history.current_step()).value_or(0)) + delta;
+    if (step < 0 || step >= static_cast<i64>(steps.size())) {
+        send_error(wire_formatted("the history has no page {} {}", abs(delta), delta < 0 ? "back"sv : "forward"sv), move(request));
+        return;
+    }
+
+    auto id = add_element_request(move(request), "history"sv, wait.release_value(), {});
+    auto& element = m_element_requests.find(id)->value;
+    element.loads_before = m_loads_begun;
+    element.awaits_load = true;
+    traverse_the_history_by_delta(delta);
+    ask_about_element(id);
 }
 
 void EmacsWebView::handle_load(JsonObject const& object)
@@ -2318,6 +2375,19 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
 }
 
 static constexpr auto element_retry_interval = AK::Duration::from_milliseconds(100);
+static constexpr auto input_retry_interval = AK::Duration::from_milliseconds(5);
+
+// What a message did to the page before it waited, for the error that tells what did not follow.
+static StringView what_was_done(StringView type)
+{
+    if (type == "click"sv)
+        return "the click was made"sv;
+    if (type == "press"sv)
+        return "the key was pressed"sv;
+    if (type == "history"sv)
+        return "the step through the history was made"sv;
+    return "the dialog was closed"sv;
+}
 
 void EmacsWebView::handle_element_request(StringView type, JsonObject const& object)
 {
@@ -2358,6 +2428,8 @@ u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsP
             .selector = move(element.selector),
             .ref = element.ref,
             .text = move(element.text),
+            .key = element.key,
+            .modifiers = element.modifiers,
             .offset = element.offset,
             .limit = element.limit,
             .path = move(path),
@@ -2378,6 +2450,12 @@ bool EmacsWebView::load_is_under_way(Optional<u64> loads_before) const
     if (has_traversable() && (traversable().has_uncommitted_navigation() || traversable().has_history_steps()))
         return true;
     return is_loading() && loads_before != m_loads_begun;
+}
+
+// Whether what the page does now can come of the message: its click or other input was sent, or it answered a dialog.
+static bool has_acted_on_the_page(auto const& element)
+{
+    return element.click != 0 || element.awaits_load || element.type == "dialog_closed"sv;
 }
 
 Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
@@ -2410,6 +2488,15 @@ void EmacsWebView::fail_requests_that_a_dialog_holds_up()
         if (auto screenshot = take_pending_screenshot(); screenshot.has_value())
             send_error(dialog_in_the_way, move(screenshot->request));
     }
+    // A page that opened the dialog while it acted on an element, as from a handler of the focus or of the pointer,
+    // does not answer until the dialog is closed.
+    Vector<u64> asked;
+    for (auto const& [id, element] : m_element_requests) {
+        if (element.question != 0 && !has_acted_on_the_page(element) && EmacsServer::control_connection_of(element.request).has_value())
+            asked.append(id);
+    }
+    for (auto id : asked)
+        finish_element_request(id, MUST(String::from_utf8(dialog_in_the_way)));
 }
 
 void EmacsWebView::ask_about_element(u64 id)
@@ -2420,16 +2507,23 @@ void EmacsWebView::ask_about_element(u64 id)
     auto& element = found->value;
     auto is_wait_for_load = element.type == "wait_for_load"sv;
     if (is_wait_for_load || element.type == "dialog_closed"sv || element.click != 0 || element.awaits_load) {
-        // What is waited for: the page that guards a click to say how it ended, then a load that began since the click
-        // was sent. A wait_for_load waits for any load.
-        auto waits_for_click = element.click != 0;
+        // What is waited for: the page that guards a click to say how it ended, or the page to handle the keys of a
+        // press and to run the tasks that they queued, then a load that began since they were sent. A wait_for_load
+        // waits for any load.
+        if (element.input != 0 && !has_pending_input_event(element.input) && (element.question == 0 || element.asked.ptr() != &page())) {
+            element.question = m_server.next_request_id();
+            element.asked = page();
+            page().async_act_on_element(element.question, "settled"_string, {}, {}, {});
+        }
+        auto waits_for_input = element.click != 0 || element.input != 0;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
-        if (!waits_for_click && !waits_for_load) {
+        if (!waits_for_input && !waits_for_load) {
             // The answer says how the page that the view shows was loaded.
             if (auto error = load_error(); error.has_value() && (is_wait_for_load || element.waited_for_load)) {
-                auto before = is_wait_for_load ? ""sv : element.type == "click"sv ? "the click was made, but "sv
-                                                                                  : "the dialog was closed, but "sv;
-                finish_element_request(id, wire_formatted("{}the page could not be loaded: {}", before, *error));
+                if (is_wait_for_load)
+                    finish_element_request(id, wire_formatted("the page could not be loaded: {}", *error));
+                else
+                    finish_element_request(id, wire_formatted("{}, but the page could not be loaded: {}", what_was_done(element.type), *error));
                 return;
             }
             finish_element_request(id, {}, is_wait_for_load ? response_status() : Optional<u16> {});
@@ -2442,8 +2536,10 @@ void EmacsWebView::ask_about_element(u64 id)
                 return;
             }
             // NB: Of two clicks that the dialog holds up, the later one is kept, unless the first has missed.
-            if (!m_held_up_wait.has_value() || m_held_up_wait->dialog != *dialog || (!m_held_up_wait->click_missed && element.click >= m_held_up_wait->click))
+            if (!m_held_up_wait.has_value() || m_held_up_wait->dialog != *dialog || (!m_held_up_wait->click_missed && element.click >= m_held_up_wait->click)) {
                 m_held_up_wait = HeldUpWait { *dialog, element.click, element.asked, element.loads_before };
+                m_held_up_wait->input = element.input;
+            }
             finish_element_request(id, {});
             return;
         }
@@ -2451,16 +2547,19 @@ void EmacsWebView::ask_about_element(u64 id)
             element.obstacle = "loading"_string;
             element.waited_for_load = true;
         }
-        element.retry->start();
+        // NB: The page handles a key within milliseconds, and the view looks again for that.
+        element.retry->start(element.input != 0 && has_pending_input_event(element.input) ? input_retry_interval : element_retry_interval);
         return;
     }
     element.question = m_server.next_request_id();
     element.asked = page();
     auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
+    // A press without an element asks whether the page takes the key.
+    auto action = element.type == "press"sv && !selector.has_value() && !element.ref.has_value() ? "ready"_string : element.type;
     if (element.type == "request_snapshot"sv)
         page().async_outline_page(element.question, move(selector), element.ref, m_next_ref, element.offset, element.limit);
     else
-        page().async_act_on_element(element.question, element.type, selector.value_or({}), element.ref, Utf16String::from_utf8(element.text));
+        page().async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, Utf16String::from_utf8(element.text));
 }
 
 String EmacsWebView::element_error(ElementRequest const& element, StringView obstacle)
@@ -2518,8 +2617,22 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
 
     auto const* answer = result.is_object() ? &result.as_object() : nullptr;
     auto status = answer ? answer->get_string("status"sv).value_or({}) : String {};
-    if (status == "done"sv && element.type.is_one_of("wait_for"sv, "fill"sv)) {
+    if (status == "settled"sv && element.input != 0) {
+        element.input = 0;
+        ask_about_element(*id);
+        return;
+    }
+    if (status == "done"sv && element.type.is_one_of("wait_for"sv, "fill"sv, "hover"sv)) {
         finish_element_request(*id, {});
+        return;
+    }
+    if (status == "done"sv && element.type == "press"sv) {
+        element.loads_before = m_loads_begun;
+        enqueue_input_event(key_event(Web::KeyEvent::Type::KeyDown, element.key.code, element.key.code_point, element.modifiers));
+        enqueue_input_event(key_event(Web::KeyEvent::Type::KeyUp, element.key.code, element.key.code_point, element.modifiers));
+        element.input = next_input_event_id() - 1;
+        element.awaits_load = true;
+        ask_about_element(*id);
         return;
     }
     if (status.is_one_of("missing"sv, "hidden"sv, "disabled"sv, "read_only"sv, "covered"sv, "dialog"sv, "paused"sv)) {
@@ -2600,10 +2713,12 @@ void EmacsWebView::element_request_timed_out(u64 id)
         error = element.type == "click"sv
             ? wire_formatted("the click was not over within {} ms", milliseconds)
             : wire_formatted("the dialog was closed, but the click that it held up was not over within {} ms", milliseconds);
+    } else if (element.input != 0) {
+        error = element.type == "press"sv
+            ? wire_formatted("the key was pressed, but the page was not done with it after {} ms", milliseconds)
+            : wire_formatted("the dialog was closed, but the page was not done with the key that it held up after {} ms", milliseconds);
     } else if (element.awaits_load) {
-        error = element.type == "click"sv
-            ? wire_formatted("the click was made, but the page still loads after {} ms", milliseconds)
-            : wire_formatted("the dialog was closed, but the page still loads after {} ms", milliseconds);
+        error = wire_formatted("{}, but the page still loads after {} ms", what_was_done(element.type), milliseconds);
     } else if (!element.obstacle.is_empty()) {
         error = wire_formatted("{}, after {} ms", element_error(element, element.obstacle), milliseconds);
     } else {
@@ -2636,12 +2751,6 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Option
     if (element->popup_blocked.has_value())
         done.set("popup_blocked"sv, element->popup_blocked.release_value());
     send(done);
-}
-
-// Whether what the page does now can come of the message: its click was sent, or it answered a dialog.
-static bool has_acted_on_the_page(auto const& element)
-{
-    return element.click != 0 || element.awaits_load || element.type == "dialog_closed"sv;
 }
 
 void EmacsWebView::did_open_view(u32 view)
@@ -2841,6 +2950,7 @@ void EmacsWebView::handle_dialog_closed(JsonObject const& object)
             return;
         }
         element.loads_before = held_up->loads_before;
+        element.input = held_up->input;
         if (held_up->click != 0 && !held_up->click_reported && held_up->page && held_up->page->is_open()) {
             element.click = held_up->click;
             element.asked = held_up->page;

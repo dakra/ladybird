@@ -54,6 +54,13 @@ static void focus(Web::DOM::Element& element)
     Web::DOM::RustFFI::rust_html_run_focusing_steps(&element, nullptr, Web::DOM::RustFFI::FocusTrigger::Other, Web::DOM::RustFFI::ScrollIntoViewOnFocus::Yes, Web::DOM::RustFFI::RequestedFocusVisibility::Unspecified);
 }
 
+// Whether the element is where what the user types goes.
+static bool has_focus(Web::Page& page, Web::DOM::Element const& element)
+{
+    auto const& document = element.document();
+    return document.focused_area().ptr() == &element && page.local_traversable()->active_document().ptr() == &document;
+}
+
 static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String const& text)
 {
     if (auto* select = as_if<Web::HTML::HTMLSelectElement>(element)) {
@@ -66,10 +73,9 @@ static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String c
         return answer(is_read_only_text_field(element) ? "read_only"sv : "not_fillable"sv);
 
     focus(element);
-    auto& document = element.document();
-    auto& traversable = *page.local_traversable();
-    if (document.focused_area().ptr() != &element || traversable.active_document().ptr() != &document)
+    if (!has_focus(page, element))
         return answer("unfocused"sv);
+    auto& traversable = *page.local_traversable();
     traversable.select_all();
     traversable.event_handler().insert_typed_text(text);
     page.client().page_did_change_input_method_context();
@@ -198,6 +204,12 @@ void forget(Web::PageId page_id)
 
 JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text)
 {
+    // A key that goes where the focus is needs a page that takes it.
+    if (action == "ready"sv) {
+        StringView obstacle;
+        return answer(document_of(page, obstacle) ? "done"sv : obstacle);
+    }
+
     auto found = find(page, selector, ref);
     if (!found.element)
         return answer(found.obstacle);
@@ -210,11 +222,17 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
         found.set("node"sv, element->unique_id().value());
         return found;
     }
-    if (element->is_actually_disabled())
+    // NB: The pointer can be over an element that is disabled.
+    auto is_hover = action == "hover"sv;
+    if (!is_hover && element->is_actually_disabled())
         return answer("disabled"sv);
     if (action == "fill"sv)
         return fill(page, *element, text);
-    if (action != "click"sv)
+    if (action == "press"sv) {
+        focus(*element);
+        return answer(has_focus(page, *element) ? "done"sv : "unfocused"sv);
+    }
+    if (action != "click"sv && !is_hover)
         return {};
 
     auto point = PageHints::hit_point_in_top_level_viewport(page, *element);
@@ -225,6 +243,12 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
     if (!point.has_value())
         return answer("covered"sv);
     auto position = page.css_to_device_point(*point);
+    if (is_hover) {
+        // NB: A move that the UI process sends waits for the next rendering update, which a page that is not shown
+        //     does not get.
+        page.handle_mousemove(position, position, 0, 0);
+        return answer("done"sv);
+    }
     auto click = answer("click"sv);
     click.set("node"sv, element->unique_id().value());
     click.set("x"sv, position.x().value());

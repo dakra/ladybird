@@ -2225,6 +2225,19 @@ void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, 
 
 void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Optional<u64> ref, Utf16String text)
 {
+    // NB: The tasks that the keys of a press queued, such as the navigation of a form that they sent, run before this
+    //     one.
+    if (action == "settled"sv) {
+        Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, Web::HTML::main_thread_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id) {
+            if (!connection)
+                return;
+            JsonObject settled;
+            settled.set("status"sv, "settled"sv);
+            connection->async_did_act_on_element(page_id, request_id, move(settled));
+        }));
+        return;
+    }
+
     auto page = this->page(page_id);
     auto result = page.has_value() ? PageElements::act(page->page(), action, selector, ref, text) : JsonValue {};
     async_did_act_on_element(page_id, request_id, move(result));
