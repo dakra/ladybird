@@ -80,7 +80,10 @@ public:
     }
 
     // A window whose first navigation is a download has nothing to show, and closes.
+    bool closes_for_download() const { return m_opener.has_value() && !m_active_document_id.has_value(); }
     void did_start_download();
+    // The page, or a window that it opened and that closed for it, began the download.
+    void did_begin_download(u64 download);
     // A window that the page, or a window it opened, opened without a view, until it is closed.
     bool has_hidden_window(ViewImplementation const& view) const
     {
@@ -191,6 +194,9 @@ private:
         // for a window.
         Vector<u32> opened {};
         Optional<String> popup_blocked {};
+        // The downloads that the page has begun since then, or since a wait_for_load came, for which the answer to a
+        // control connection waits.
+        Vector<u64> downloads {};
     };
 
     // An element a hint session labels, in the process hosting its document.
@@ -314,6 +320,7 @@ private:
     static String element_error(ElementRequest const&, StringView obstacle);
     bool load_is_under_way(Optional<u64> loads_before = {}) const;
     Optional<u64> dialog_that_holds_the_page_up() const;
+    Optional<String> download_under_way(ElementRequest const&) const;
     void did_act_on_element(WebContentPage&, u64 question, JsonValue const&);
     void element_request_timed_out(u64 id);
     // Sends the error, or else the answer, which is a done when none is given. A status goes into the answer.

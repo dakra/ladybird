@@ -249,7 +249,7 @@ JsonObject EmacsServer::download_description(FileDownloader::Download const& dow
 {
     JsonObject description;
     description.set("id"sv, download.id);
-    if (auto view_id = m_download_views.get(download.id); view_id.has_value())
+    if (auto view_id = m_download_origins.get(download.id).map([](auto const& origin) { return origin.view; }); view_id.has_value())
         description.set("view"sv, *view_id);
     else
         description.set("view"sv, JsonValue {});
@@ -274,15 +274,75 @@ void EmacsServer::download_added(FileDownloader::Download const& download)
 {
     auto view_id = m_view_of_next_download;
     m_view_of_next_download = {};
-    if (view_id.has_value())
-        m_download_views.set(download.id, *view_id);
+    auto* view = view_with_id(view_id);
+    if (view) {
+        // NB: A window that closes for the download leaves it to the page that opened the window.
+        auto* named_for = view->closes_for_download() ? view_with_id(view->opener()) : view;
+        m_download_origins.set(download.id, { view->id(), named_for ? named_for->id() : view->id(), view->owner(), false });
+        if (named_for)
+            named_for->did_begin_download(download.id);
+    }
 
     auto message = download_description(download);
     message.set("type"sv, "download"sv);
     send(message);
 
-    if (auto* view = view_with_id(view_id))
+    if (view)
         view->did_start_download();
+}
+
+Optional<String> EmacsServer::download_under_way(ReadonlySpan<u64> downloads) const
+{
+    for (auto id : downloads) {
+        auto download = Application::the().file_downloader().download(id);
+        if (download.has_value() && download->status == FileDownloader::DownloadStatus::InProgress)
+            return EmacsProtocol::wire_text(download->destination.basename());
+    }
+    return {};
+}
+
+void EmacsServer::add_downloads_to(JsonObject& answer, u32 view) const
+{
+    JsonArray downloads;
+    for (auto const& download : Application::the().file_downloader().downloads()) {
+        auto origin = m_download_origins.get(download.id);
+        if (origin.has_value() && origin->named_for == view && (FileDownloader::status_is_active(download.status) || !origin->was_named_as_over))
+            downloads.must_append(download_description(download));
+    }
+    if (!downloads.is_empty())
+        answer.set("downloads"sv, move(downloads));
+}
+
+void EmacsServer::did_name_downloads_of(u32 view)
+{
+    for (auto& [id, origin] : m_download_origins) {
+        if (origin.named_for != view || origin.was_named_as_over)
+            continue;
+        auto download = Application::the().file_downloader().download(id);
+        origin.was_named_as_over = !download.has_value() || !FileDownloader::status_is_active(download->status);
+    }
+}
+
+void EmacsServer::handle_request_downloads(JsonObject const& message)
+{
+    auto request = echoed(message, "request"sv);
+    auto connection = control_connection_of(request);
+    auto client = connection.has_value() ? m_control_clients.get(*connection) : Optional<ControlClient const&> {};
+    JsonArray downloads;
+    for (auto const& download : Application::the().file_downloader().downloads()) {
+        // NB: The view of a download may be closed, so its owner is the one of then.
+        if (client.has_value() && client->has_own_views_only) {
+            auto origin = m_download_origins.get(download.id);
+            if (!origin.has_value() || !origin->owner.has_value() || *origin->owner != client->name)
+                continue;
+        }
+        downloads.must_append(download_description(download));
+    }
+    JsonObject answer;
+    answer.set("type"sv, "downloads"sv);
+    answer.set("request"sv, move(request));
+    answer.set("downloads"sv, move(downloads));
+    send(answer);
 }
 
 void EmacsServer::download_updated(FileDownloader::Download const& download)
@@ -294,7 +354,7 @@ void EmacsServer::download_updated(FileDownloader::Download const& download)
 
 void EmacsServer::download_removed(u64 id, IsPrivate)
 {
-    m_download_views.remove(id);
+    m_download_origins.remove(id);
     JsonObject message;
     message.set("type"sv, "download_removed"sv);
     message.set("id"sv, id);
@@ -406,24 +466,34 @@ bool EmacsServer::send(JsonObject const& message)
 {
     auto request = message.get("request"sv);
     if (auto connection = request.has_value() ? control_connection_of(*request) : Optional<u64> {}; connection.has_value()) {
+        auto const* view = view_with_id(message.get_u32("view"sv));
+        if (view && !reaches(*request, *view))
+            view = nullptr;
         auto encoded = [&](bool with_state) {
             auto answer = message;
             answer.remove("request"sv);
             if (auto own_request = request->as_object().get("request"sv); own_request.has_value())
                 answer.set("request"sv, *own_request);
-            if (auto const* view = with_state ? view_with_id(answer.get_u32("view"sv)) : nullptr; view && reaches(*request, *view))
+            if (view && with_state) {
                 view->add_state_to(answer);
+                add_downloads_to(answer, view->id());
+            }
             return EmacsProtocol::encode_control_record(answer);
         };
-        auto record = encoded(true);
+        auto has_state = true;
+        auto record = encoded(has_state);
         // NB: The state of the view can be what makes an answer too long for a record.
-        if (record.is_error())
-            record = encoded(false);
+        if (record.is_error()) {
+            has_state = false;
+            record = encoded(has_state);
+        }
         if (record.is_error()) {
             dbgln("Emacs: dropping a '{}' message to a control connection that does not fit a record", message.get_string("type"sv).value_or({}));
             return false;
         }
         m_transport->send_record_to_control_connection(*connection, record.release_value());
+        if (view && has_state)
+            did_name_downloads_of(view->id());
         return true;
     }
 
@@ -701,6 +771,10 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
         handle_request_views(command);
         return;
     }
+    if (type == "request_downloads"sv) {
+        handle_request_downloads(command);
+        return;
+    }
     if (type == "request_browsing_history"sv) {
         if (auto client = m_control_clients.get(connection); client.has_value() && client->has_own_views_only)
             send_error({}, "the browsing history is not for a connection that has its own views only"sv, move(request));
@@ -772,6 +846,7 @@ void EmacsServer::handle_request_views(JsonObject const& message)
         else
             description.set("opener"sv, JsonValue {});
         view->add_state_to(description);
+        add_downloads_to(description, view->id());
         views.must_append(move(description));
     }
     JsonObject answer;
@@ -864,6 +939,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("control_own_views"sv);
     features.must_append("shut_down"sv);
     features.must_append("control_pickers"sv);
+    features.must_append("control_downloads"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

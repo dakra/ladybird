@@ -762,7 +762,7 @@ void EmacsWebView::send_held_messages()
 
 void EmacsWebView::did_start_download()
 {
-    if (m_opener.has_value() && !m_active_document_id.has_value())
+    if (closes_for_download())
         close_for_page();
 }
 
@@ -2467,6 +2467,14 @@ static bool has_acted_on_the_page(auto const& element)
     return element.click != 0 || element.awaits_load || element.type == "dialog_closed"sv;
 }
 
+// The name of a download that the answer waits for, which one to a control connection does.
+Optional<String> EmacsWebView::download_under_way(ElementRequest const& element) const
+{
+    if (!EmacsServer::control_connection_of(element.request).has_value())
+        return {};
+    return m_server.download_under_way(element.downloads.span());
+}
+
 Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
 {
     if (MonotonicTime::now() - m_dialog_opened_at < dialog_answer_grace)
@@ -2517,8 +2525,8 @@ void EmacsWebView::ask_about_element(u64 id)
     auto is_wait_for_load = element.type == "wait_for_load"sv;
     if (is_wait_for_load || element.type == "dialog_closed"sv || element.click != 0 || element.awaits_load) {
         // What is waited for: the page that guards a click to say how it ended, or the page to handle the keys of a
-        // press and to run the tasks that they queued, then a load that began since they were sent. A wait_for_load
-        // waits for any load.
+        // press and to run the tasks that they queued, then a load and the downloads that began since they were sent.
+        // A wait_for_load waits for any load, and for the downloads that began since it came.
         auto has_sent_input = element.awaits_tasks || (element.input != 0 && !has_pending_input_event(element.input));
         if (has_sent_input && (element.question == 0 || element.asked.ptr() != &page())) {
             element.question = m_server.next_request_id();
@@ -2527,7 +2535,8 @@ void EmacsWebView::ask_about_element(u64 id)
         }
         auto waits_for_input = element.click != 0 || element.input != 0 || element.awaits_tasks;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
-        if (!waits_for_input && !waits_for_load) {
+        auto waits_for_download = download_under_way(element).has_value();
+        if (!waits_for_input && !waits_for_load && !waits_for_download) {
             // The answer says how the page that the view shows was loaded.
             if (auto error = load_error(); error.has_value() && (is_wait_for_load || element.waited_for_load)) {
                 if (is_wait_for_load)
@@ -2539,7 +2548,8 @@ void EmacsWebView::ask_about_element(u64 id)
             finish_element_request(id, {}, is_wait_for_load ? response_status() : Optional<u16> {});
             return;
         }
-        if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value()) {
+        // NB: A dialog holds no download up.
+        if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value() && (waits_for_input || waits_for_load)) {
             if (is_wait_for_load) {
                 auto is_for_control_connection = EmacsServer::control_connection_of(element.request).has_value();
                 finish_element_request(id, is_for_control_connection ? MUST(String::from_utf8(dialog_in_the_way)) : "a dialog holds the page up"_string);
@@ -2730,6 +2740,10 @@ void EmacsWebView::element_request_timed_out(u64 id)
             : wire_formatted("the dialog was closed, but the page was not done with the key that it held up after {} ms", milliseconds);
     } else if (element.awaits_tasks) {
         error = wire_formatted("the page was not done with the answer after {} ms", milliseconds);
+    } else if (auto download = download_under_way(element); download.has_value()) {
+        error = element.type == "wait_for_load"sv
+            ? wire_formatted("the download of {} was not over after {} ms", *download, milliseconds)
+            : wire_formatted("{}, but the download of {} was not over after {} ms", what_was_done(element.type), *download, milliseconds);
     } else if (element.awaits_load) {
         error = wire_formatted("{}, but the page still loads after {} ms", what_was_done(element.type), milliseconds);
     } else if (!element.obstacle.is_empty()) {
@@ -2771,6 +2785,14 @@ void EmacsWebView::did_open_view(u32 view)
     for (auto& [id, element] : m_element_requests) {
         if (has_acted_on_the_page(element))
             element.opened.append(view);
+    }
+}
+
+void EmacsWebView::did_begin_download(u64 download)
+{
+    for (auto& [id, element] : m_element_requests) {
+        if (has_acted_on_the_page(element) || element.type == "wait_for_load"sv)
+            element.downloads.append(download);
     }
 }
 

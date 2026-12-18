@@ -57,6 +57,9 @@ public:
     // The directory a download of the view's page is saved in, without asking the client: the one its hello named,
     // else the user's downloads directory. When that is no directory the client is told so, and there is none.
     static Optional<ByteString> download_directory(StringView name, ViewImplementation const*);
+    // The name of one of the downloads that is in progress.
+    // NB: A paused one is waited for by nobody, as only the client's user lets it go on.
+    Optional<String> download_under_way(ReadonlySpan<u64> downloads) const;
 
     // The pages the views visit, in the History database of the profile, which the Ladybird app of the profile shares.
     HistoryStore& history_store() { return *m_history_store; }
@@ -112,6 +115,7 @@ private:
     JsonObject welcome() const;
     void handle_control_connection_message(u64 connection, JsonObject const&);
     void handle_request_views(JsonObject const&);
+    void handle_request_downloads(JsonObject const&);
     void handle_create_view(JsonObject const&);
     void handle_close_view(JsonObject const&);
 
@@ -120,6 +124,8 @@ private:
     virtual void download_updated(FileDownloader::Download const&) override;
     virtual void download_removed(u64 id, IsPrivate) override;
     JsonObject download_description(FileDownloader::Download const&) const;
+    void add_downloads_to(JsonObject&, u32 view) const;
+    void did_name_downloads_of(u32 view);
     void handle_download_command(StringView type, JsonObject const&);
 
     void handle_request_browsing_history(JsonObject const&);
@@ -151,9 +157,18 @@ private:
     HashMap<u64, ControlClient> m_control_clients;
     // The directory for downloads that the last hello named, which stays when its client goes away.
     Optional<ByteString> m_download_directory;
-    // The view whose page asked where to save the download that is added next, and the views of the downloads.
+    // Where a download is from: the view whose page began it and that view's owner, and the view whose answers to a
+    // control connection name it, which is the view whose page opened a window that closed for the download. The
+    // answers name a download while it is not over, and once when it is.
+    struct DownloadOrigin {
+        u32 view { 0 };
+        u32 named_for { 0 };
+        Optional<String> owner;
+        bool was_named_as_over { false };
+    };
+    // The view whose page asked where to save the download that is added next, and where the downloads are from.
     Optional<u32> m_view_of_next_download;
-    HashMap<u64, u32> m_download_views;
+    HashMap<u64, DownloadOrigin> m_download_origins;
     Vector<int> m_signal_handler_ids;
 };
 
