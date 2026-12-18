@@ -401,28 +401,47 @@ static Vector<CSSPixelPoint, 34> points_to_try(CSSPixelRect const& box)
     return points;
 }
 
+// The part of an element that a click is to hit to do what a click on the element is for. Of a file input that is its
+// button: a click on the label beside the button opens no picker.
+static Web::DOM::Element& part_to_click(Web::DOM::Element& element)
+{
+    auto* input = as_if<Web::HTML::HTMLInputElement>(element);
+    if (!input || input->type_state() != Web::HTML::HTMLInputElement::TypeAttributeState::FileUpload || !input->shadow_root())
+        return element;
+    if (auto* button = input->shadow_root()->first_child_of_type<Web::HTML::HTMLButtonElement>())
+        return *button;
+    return element;
+}
+
 // A point of one of the element's boxes, in the local root's viewport, inside the clip, where a mouse event would hit
-// the element or something in it. The first box that shows any of itself gives the label its place.
+// the part of the element to click or something in it, or the element where no point hits that part. The first box
+// that shows any of itself gives the label its place.
 // NB: A mouse event is at a whole device pixel, so that is where the point is tried.
 static Optional<HitPoint> hit_point_of(Web::Page& page, Web::HTML::LocalNavigable& root, Web::DOM::Element& element, Vector<CSSPixelRect> const& rects, CSSPixelPoint offset, CSSPixelRect const& clip)
 {
-    Optional<CSSPixelPoint> label_position;
-    for (auto const& rect : rects) {
-        auto visible = rect.translated(offset).intersected(clip);
-        if (visible.width() < 1 || visible.height() < 1)
-            continue;
-        if (!label_position.has_value())
-            label_position = visible.location();
-        for (auto candidate : points_to_try(visible)) {
-            auto point = page.device_to_css_point(page.css_to_device_point(candidate));
-            if (!visible.contains(point))
+    auto hit_point_in = [&](Web::DOM::Element& target) -> Optional<HitPoint> {
+        Optional<CSSPixelPoint> label_position;
+        for (auto const& rect : rects) {
+            auto visible = rect.translated(offset).intersected(clip);
+            if (visible.width() < 1 || visible.height() < 1)
                 continue;
-            auto hit = Web::node_hit_from_local_root(root, point);
-            if (hit && element.is_shadow_including_inclusive_ancestor_of(*hit))
-                return HitPoint { point, *label_position };
+            if (!label_position.has_value())
+                label_position = visible.location();
+            for (auto candidate : points_to_try(visible)) {
+                auto point = page.device_to_css_point(page.css_to_device_point(candidate));
+                if (!visible.contains(point))
+                    continue;
+                auto hit = Web::node_hit_from_local_root(root, point);
+                if (hit && target.is_shadow_including_inclusive_ancestor_of(*hit))
+                    return HitPoint { point, *label_position };
+            }
         }
-    }
-    return {};
+        return {};
+    };
+    auto& part = part_to_click(element);
+    if (auto point = hit_point_in(part); point.has_value() || &part == &element)
+        return point;
+    return hit_point_in(element);
 }
 
 struct Found {
