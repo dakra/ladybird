@@ -231,6 +231,7 @@ void PageClient::finalize()
         --s_pages_with_devtools_client;
         update_keeps_long_stack_traces();
     }
+    set_reports_network_response_bodies(false);
 }
 
 void PageClient::visit_edges(GC::Cell::Visitor& visitor)
@@ -2140,6 +2141,7 @@ void PageClient::page_did_close()
         --s_pages_with_devtools_client;
         update_keeps_long_stack_traces();
     }
+    set_reports_network_response_bodies(false);
 
     // NOTE: This only removes the strong reference the PageHost has for this PageClient.
     //       It will be GC'd 'later'.
@@ -2824,9 +2826,21 @@ void PageClient::page_did_receive_network_response_body(u64 request_id, Readonly
 {
     // NB: The rest of the body of a navigation response that the UI process fetched goes to the tab whose DevTools show
     //     the navigation, which another page can display.
-    if (!has_devtools_client() && request_id < Web::HTML::first_ui_process_network_request_id)
+    if (!has_devtools_client() && !m_reports_network_response_bodies && request_id < Web::HTML::first_ui_process_network_request_id)
         return;
     client().async_did_receive_network_response_body(m_id, request_id, data);
+}
+
+void PageClient::set_reports_network_response_bodies(bool reports_network_response_bodies)
+{
+    if (m_reports_network_response_bodies == reports_network_response_bodies)
+        return;
+    m_reports_network_response_bodies = reports_network_response_bodies;
+    // NB: The fetches of the agent report the bytes of a body while one of its pages takes them.
+    if (reports_network_response_bodies)
+        m_network_activity_observers->page_did_gain_devtools_client();
+    else
+        m_network_activity_observers->page_did_lose_devtools_client();
 }
 
 void PageClient::set_has_devtools_client(bool has_devtools_client)

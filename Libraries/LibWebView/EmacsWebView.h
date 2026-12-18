@@ -97,7 +97,7 @@ public:
     // The view whose page opened this one, which may be closed by now.
     Optional<u32> opener() const { return m_opener; }
     // The name of the control connection that made the view, or that made the one whose page opened it.
-    void set_owner(Optional<String> owner) { m_owner = move(owner); }
+    void set_owner(Optional<String> owner);
     Optional<String> const& owner() const { return m_owner; }
     // What the page did with a window that it asked for: the answers to the messages that wait tell it.
     void did_open_view(u32 view);
@@ -297,6 +297,7 @@ private:
     // ^ViewImplementation
     virtual void did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect) override;
     virtual void did_change_state() override;
+    virtual void prepare_page_for_navigable(WebContentPage&) override;
     virtual void update_zoom() override;
     virtual void did_request_context_menu(ContextMenuRequest) override;
     virtual void insert_clipboard_item(Web::Clipboard::SystemClipboardItem) override;
@@ -352,6 +353,7 @@ private:
     void handle_complete(JsonObject const&);
     void handle_request_source(JsonObject const&);
     void handle_request_console(JsonObject const&);
+    void handle_request_network(JsonObject const&);
     void did_get_document_source(WebContentPage&, u64 request_id, bool failed, String const& source_or_message);
     void fail_pending_requests(StringView text);
     void fail_requests_that_a_dialog_holds_up();
@@ -533,6 +535,53 @@ private:
     u64 m_console_messages_sent_to_client { 0 };
     // By the number that the process of the page gave the request, the oldest first.
     OrderedHashMap<u64, PageRequest> m_page_requests;
+
+    // A request that a page of the view made of the network.
+    struct NetworkRequest {
+        String method;
+        String url;
+        // What asked for it, when the page tells.
+        Optional<String> initiator;
+        UnixDateTime time;
+        MonotonicTime began { MonotonicTime::now() };
+        // The URL of the page that the view showed then.
+        String page;
+        Optional<u32> status;
+        Optional<String> reason;
+        Optional<String> mime;
+        Requests::CacheState cache_state { Requests::CacheState::NotCached };
+        // Once it is over: the bytes of the body of the response, the milliseconds it took, and why it failed.
+        bool is_over { false };
+        u64 size { 0 };
+        i64 duration { 0 };
+        Optional<String> error;
+        // The headers and the first part of each body, of a request of a view with an owner.
+        bool keeps_content { false };
+        Vector<HTTP::Header> request_headers;
+        Vector<HTTP::Header> response_headers;
+        ByteBuffer request_body;
+        ByteBuffer body;
+        bool request_body_is_cut { false };
+        bool body_is_cut { false };
+
+        size_t bytes() const;
+        void drop_content();
+    };
+    void did_start_network_request(u64 request_id, URL::URL const&, ByteString const& method, Vector<HTTP::Header> const&, ReadonlyBytes body, Optional<String> const& initiator);
+    void did_receive_network_response(u64 request_id, u32 status, Optional<String> const& reason, Vector<HTTP::Header> const&, Requests::CacheState);
+    void did_receive_network_response_body(u64 request_id, ReadonlyBytes);
+    void did_end_network_request(u64 request_id, u64 size, Optional<Requests::NetworkError> const&);
+    // Changes a request that has not ended, and keeps count of the bytes that the requests of the view take.
+    void change_network_request(u64 request_id, Function<void(NetworkRequest&)> const&);
+    JsonObject network_request_entry(u64 number, NetworkRequest const&, String const& url_of_view) const;
+
+    // The latest requests of the pages of the view. A request has the number of requests that began up to it as its
+    // number, so the last one has m_network_request_count.
+    OrderedHashMap<u64, NetworkRequest> m_network_requests;
+    size_t m_network_bytes { 0 };
+    u64 m_network_request_count { 0 };
+    // The requests that have not ended, by the number that the process of the page gave them, the oldest first.
+    OrderedHashMap<u64, u64> m_network_requests_under_way;
     // The requests of the document that failed when the parser asked ahead, the oldest first.
     OrderedHashTable<String> m_requests_failed_ahead;
     // The page that made them.

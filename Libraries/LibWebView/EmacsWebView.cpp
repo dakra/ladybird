@@ -79,6 +79,17 @@ static constexpr size_t maximum_console_url_bytes = 2048;
 static constexpr u64 default_console_messages_limit = 100;
 // How many requests of a page the view knows at a time, to name the one that fails.
 static constexpr size_t maximum_known_page_requests = 1000;
+// How much of the requests of a view's pages the view keeps: so many requests, of each so much of its headers either
+// way and of either body, and no more than so much in all.
+static constexpr size_t maximum_kept_network_requests = 1000;
+static constexpr size_t maximum_network_header_bytes = 64 * KiB;
+static constexpr size_t maximum_network_body_bytes = 1 * MiB;
+static constexpr size_t maximum_kept_network_bytes = 32 * MiB;
+static constexpr u64 default_network_requests_limit = 100;
+// What a header counts for beside its name and value.
+static constexpr size_t bytes_for_a_network_header = 64;
+// NB: The requests fit without their headers and bodies, and one of them with them.
+static_assert(maximum_kept_network_requests * 3 * maximum_console_url_bytes + 2 * (maximum_network_header_bytes + maximum_network_body_bytes) <= maximum_kept_network_bytes);
 // NB: The latest message is always kept.
 static_assert(maximum_text_bytes + 2 * maximum_console_url_bytes <= maximum_kept_console_bytes);
 
@@ -389,19 +400,21 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
 
     // A resource that the page asked for and did not get is an error in its console, as in other browsers.
-    on_network_request_started = [this](u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const&, ByteBuffer, Optional<String> initiator_type, String, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority) {
+    on_network_request_started = [this](u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const& headers, ByteBuffer body, Optional<String> initiator_type, String, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority) {
         forget_requests_of_another_page();
         // NB: A process that connects anew for its requests numbers them from the start.
         m_page_requests.remove(request_id);
         if (is_navigation_request)
             return;
+        did_start_network_request(request_id, url, method, headers, body, initiator_type);
         // NB: A request that the page gives up, as with abort() or by going to another page, has no end.
         if (m_page_requests.size() >= maximum_known_page_requests)
             m_page_requests.take_first();
         // NB: What the parser asks for ahead of the elements has no initiator type, as a few other requests.
         m_page_requests.set(request_id, { EmacsProtocol::wire_text(ByteString::formatted("{} {}", method, url), maximum_console_url_bytes), !initiator_type.has_value() });
     };
-    on_network_response_headers_received = [this](u64 request_id, u32 status_code, Optional<String> const& reason_phrase, Vector<HTTP::Header> const&, Requests::CacheState) {
+    on_network_response_headers_received = [this](u64 request_id, u32 status_code, Optional<String> const& reason_phrase, Vector<HTTP::Header> const& headers, Requests::CacheState cache_state) {
+        did_receive_network_response(request_id, status_code, reason_phrase, headers, cache_state);
         if (status_code < 400)
             return;
         auto request = m_page_requests.take(request_id);
@@ -412,7 +425,11 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         else
             keep_failed_request(*request, ByteString::number(status_code));
     };
-    on_network_request_finished = [this](u64 request_id, u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error) {
+    on_network_response_body_received = [this](u64 request_id, ByteBuffer data) {
+        did_receive_network_response_body(request_id, data);
+    };
+    on_network_request_finished = [this](u64 request_id, u64 body_size, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error) {
+        did_end_network_request(request_id, body_size, network_error);
         auto request = m_page_requests.take(request_id);
         if (request.has_value() && network_error.has_value())
             keep_failed_request(*request, ByteString::formatted("failed: {}", Requests::network_error_to_string(*network_error)));
@@ -422,6 +439,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         // Nothing is left of the page that asked.
         withdraw_page_requests();
         m_page_requests.clear();
+        m_network_requests_under_way.clear();
         m_requests_failed_ahead.clear();
         end_hint_session(HintSessionEnd::Cancelled);
         m_hint_activations.clear();
@@ -1326,6 +1344,8 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
             send_kept_console_messages_to_client();
     } else if (type == "request_console"sv) {
         handle_request_console(object);
+    } else if (type == "request_network"sv) {
+        handle_request_network(object);
     } else if (type == "hints"sv) {
         handle_hints(object);
     } else if (type == "hints_narrow"sv) {
@@ -1728,6 +1748,7 @@ void EmacsWebView::forget_requests_of_another_page()
         return;
     m_page_of_requests = &page();
     m_page_requests.clear();
+    m_network_requests_under_way.clear();
     m_requests_failed_ahead.clear();
 }
 
@@ -1818,6 +1839,282 @@ void EmacsWebView::handle_request_console(JsonObject const& object)
     answer.set("request"sv, move(request));
     answer.set("messages"sv, move(messages));
     answer.set("next"sv, m_console_message_count);
+    answer.set("total"sv, total);
+    answer.set("dropped"sv, before_kept - min(before_kept, since.value_or(0)));
+    send(answer);
+}
+
+void EmacsWebView::set_owner(Optional<String> owner)
+{
+    m_owner = move(owner);
+    if (m_owner.has_value())
+        page().async_set_reports_network_response_bodies(true);
+}
+
+void EmacsWebView::prepare_page_for_navigable(WebContentPage& page)
+{
+    ViewImplementation::prepare_page_for_navigable(page);
+    // The bodies of the responses to the requests of a view with an owner are kept.
+    if (m_owner.has_value())
+        page.async_set_reports_network_response_bodies(true);
+}
+
+static size_t bytes_of(Vector<HTTP::Header> const& headers)
+{
+    size_t bytes = 0;
+    for (auto const& header : headers)
+        bytes += header.name.length() + header.value.length() + bytes_for_a_network_header;
+    return bytes;
+}
+
+size_t EmacsWebView::NetworkRequest::bytes() const
+{
+    auto bytes_of_text = [](Optional<String> const& text) { return text.map([](auto const& text) { return text.byte_count(); }).value_or(0); };
+    return method.byte_count() + url.byte_count() + page.byte_count() + bytes_of_text(initiator) + bytes_of_text(reason) + bytes_of_text(mime) + bytes_of_text(error)
+        + bytes_of(request_headers) + bytes_of(response_headers) + request_body.size() + body.size();
+}
+
+void EmacsWebView::NetworkRequest::drop_content()
+{
+    keeps_content = false;
+    request_headers.clear();
+    response_headers.clear();
+    request_body.clear();
+    body.clear();
+    request_body_is_cut = false;
+    body_is_cut = false;
+}
+
+// The headers that are kept: the first ones, as far as they fit.
+static Vector<HTTP::Header> kept_headers(Vector<HTTP::Header> const& headers)
+{
+    Vector<HTTP::Header> kept;
+    size_t bytes = 0;
+    for (auto const& header : headers) {
+        bytes += header.name.length() + header.value.length() + bytes_for_a_network_header;
+        if (bytes > maximum_network_header_bytes)
+            break;
+        kept.append(header);
+    }
+    return kept;
+}
+
+// Whether the body has room for all of the bytes. It takes those that it has room for.
+static bool append_to_body(ByteBuffer& body, ReadonlyBytes bytes)
+{
+    auto kept = bytes.trim(maximum_network_body_bytes - body.size());
+    return !body.try_append(kept).is_error() && kept.size() == bytes.size();
+}
+
+void EmacsWebView::did_start_network_request(u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const& headers, ReadonlyBytes body, Optional<String> const& initiator)
+{
+    NetworkRequest request;
+    request.method = EmacsProtocol::wire_text(method, 64);
+    request.url = console_url(url);
+    request.initiator = initiator.map([](auto const& initiator) { return EmacsProtocol::wire_text(initiator, 64); });
+    request.time = UnixDateTime::now();
+    request.page = console_url(this->url());
+    request.keeps_content = m_owner.has_value();
+    if (request.keeps_content) {
+        request.request_headers = kept_headers(headers);
+        request.request_body_is_cut = !append_to_body(request.request_body, body);
+    }
+    m_network_bytes += request.bytes();
+    m_network_requests.set(++m_network_request_count, move(request));
+    // NB: A request that the page gives up, as with abort() or by going to another page, has no end.
+    if (m_network_requests_under_way.size() >= maximum_kept_network_requests)
+        m_network_requests_under_way.take_first();
+    m_network_requests_under_way.set(request_id, m_network_request_count);
+    change_network_request(request_id, [](auto&) { });
+}
+
+void EmacsWebView::change_network_request(u64 request_id, Function<void(NetworkRequest&)> const& change)
+{
+    auto number = m_network_requests_under_way.get(request_id);
+    auto request = number.has_value() ? m_network_requests.get(*number) : OptionalNone {};
+    if (!request.has_value())
+        return;
+    m_network_bytes -= request->bytes();
+    change(*request);
+    m_network_bytes += request->bytes();
+
+    while (m_network_requests.size() > maximum_kept_network_requests)
+        m_network_bytes -= m_network_requests.take_first().bytes();
+    // The headers and bodies of the oldest requests make room for those of the latest ones.
+    for (auto& [kept_number, kept] : m_network_requests) {
+        if (m_network_bytes <= maximum_kept_network_bytes)
+            break;
+        m_network_bytes -= kept.bytes();
+        kept.drop_content();
+        m_network_bytes += kept.bytes();
+    }
+}
+
+void EmacsWebView::did_receive_network_response(u64 request_id, u32 status, Optional<String> const& reason, Vector<HTTP::Header> const& headers, Requests::CacheState cache_state)
+{
+    change_network_request(request_id, [&](NetworkRequest& request) {
+        request.status = status;
+        request.reason = reason.map([](auto const& reason) { return EmacsProtocol::wire_text(reason, 256); });
+        request.cache_state = cache_state;
+        request.mime = {};
+        for (auto const& header : headers) {
+            if (!header.name.equals_ignoring_ascii_case("Content-Type"sv))
+                continue;
+            auto type = header.value.view().find(';').map([&](auto end) { return header.value.substring_view(0, end); }).value_or(header.value).trim_whitespace();
+            if (!type.is_empty())
+                request.mime = EmacsProtocol::wire_text(type, 128);
+        }
+        // NB: The first bytes of the body can come before the headers.
+        if (request.keeps_content)
+            request.response_headers = kept_headers(headers);
+    });
+}
+
+void EmacsWebView::did_receive_network_response_body(u64 request_id, ReadonlyBytes bytes)
+{
+    change_network_request(request_id, [&](NetworkRequest& request) {
+        if (request.keeps_content && !append_to_body(request.body, bytes))
+            request.body_is_cut = true;
+    });
+}
+
+void EmacsWebView::did_end_network_request(u64 request_id, u64 size, Optional<Requests::NetworkError> const& error)
+{
+    change_network_request(request_id, [&](NetworkRequest& request) {
+        request.is_over = true;
+        request.size = size;
+        request.duration = (MonotonicTime::now() - request.began).to_milliseconds();
+        request.error = error.map([](auto error) { return MUST(String::from_utf8(Requests::network_error_to_string(error))); });
+    });
+    m_network_requests_under_way.remove(request_id);
+}
+
+// A body is text when it is UTF-8, of which a body that is not whole may lack the end of a character.
+static void set_body(JsonObject& entry, StringView key, StringView key_of_base64, ReadonlyBytes body, bool is_whole)
+{
+    if (body.is_empty())
+        return;
+    for (size_t lost = 0; lost <= (is_whole ? 0u : 3u) && lost < body.size(); ++lost) {
+        if (auto text = String::from_utf8(StringView { body.trim(body.size() - lost) }); !text.is_error()) {
+            entry.set(key, text.release_value());
+            return;
+        }
+    }
+    entry.set(key_of_base64, MUST(encode_base64(body)));
+}
+
+static JsonArray headers_for_wire(Vector<HTTP::Header> const& headers)
+{
+    JsonArray array;
+    for (auto const& header : headers) {
+        JsonArray pair;
+        pair.must_append(EmacsProtocol::wire_text(header.name, maximum_network_header_bytes));
+        pair.must_append(EmacsProtocol::wire_text(header.value, maximum_network_header_bytes));
+        array.must_append(move(pair));
+    }
+    return array;
+}
+
+JsonObject EmacsWebView::network_request_entry(u64 number, NetworkRequest const& request, String const& url_of_view) const
+{
+    JsonObject entry;
+    entry.set("id"sv, number);
+    entry.set("method"sv, request.method);
+    entry.set("url"sv, request.url);
+    if (request.initiator.has_value())
+        entry.set("initiator"sv, *request.initiator);
+    entry.set("time"sv, request.time.milliseconds_since_epoch());
+    if (request.page != url_of_view)
+        entry.set("page"sv, request.page);
+    if (request.status.has_value())
+        entry.set("status"sv, *request.status);
+    if (request.mime.has_value())
+        entry.set("mime"sv, *request.mime);
+    if (request.cache_state != Requests::CacheState::NotCached)
+        entry.set("cache"sv, request.cache_state == Requests::CacheState::Local ? "local"sv : "validated"sv);
+    if (!request.is_over) {
+        entry.set("pending"sv, true);
+        return entry;
+    }
+    entry.set("size"sv, request.size);
+    entry.set("duration"sv, request.duration);
+    if (request.error.has_value())
+        entry.set("error"sv, *request.error);
+    return entry;
+}
+
+void EmacsWebView::handle_request_network(JsonObject const& object)
+{
+    auto request = echoed(object, "request"sv);
+    auto id = object.get_u64("id"sv);
+    auto since = object.get_u64("since"sv);
+    auto limit = object.get_u64("limit"sv);
+    if (request.is_null()) {
+        send_error("request_network needs a request"sv);
+        return;
+    }
+    auto is_malformed = object.has("id"sv)
+        ? !id.has_value() || object.has("since"sv) || object.has("limit"sv)
+        : (object.has("since"sv) && !since.has_value()) || (object.has("limit"sv) && limit.value_or(0) < 1);
+    if (is_malformed) {
+        send_error("request_network needs a whole number for id, or whole numbers for since and limit, and a limit of at least 1"sv, request);
+        return;
+    }
+    auto url_of_view = console_url(displayed_url());
+
+    // One request is told with its headers and bodies, where they are kept.
+    if (id.has_value()) {
+        auto kept = m_network_requests.get(*id);
+        if (!kept.has_value()) {
+            if (*id == 0 || *id > m_network_request_count)
+                send_error(wire_formatted("the view has had no request {}", *id), request);
+            else
+                send_error(wire_formatted("request {} is no longer kept", *id), request);
+            return;
+        }
+        auto entry = network_request_entry(*id, *kept, url_of_view);
+        if (kept->reason.has_value() && !kept->reason->is_empty())
+            entry.set("reason"sv, *kept->reason);
+        if (kept->keeps_content) {
+            entry.set("request_headers"sv, headers_for_wire(kept->request_headers));
+            set_body(entry, "request_body"sv, "request_body_base64"sv, kept->request_body, !kept->request_body_is_cut);
+            if (kept->request_body_is_cut)
+                entry.set("request_body_cut"sv, true);
+            if (kept->status.has_value())
+                entry.set("response_headers"sv, headers_for_wire(kept->response_headers));
+            set_body(entry, "body"sv, "body_base64"sv, kept->body, kept->is_over && !kept->body_is_cut);
+            if (kept->body_is_cut)
+                entry.set("body_cut"sv, true);
+        }
+        JsonArray requests;
+        requests.must_append(move(entry));
+        auto answer = message("network_requests"sv);
+        answer.set("request"sv, move(request));
+        answer.set("requests"sv, move(requests));
+        answer.set("next"sv, m_network_request_count);
+        answer.set("total"sv, 1);
+        answer.set("dropped"sv, 0);
+        send(answer);
+        return;
+    }
+
+    // NB: The requests are numbered from 1 in the order they began, and the last one kept is the last one that began.
+    auto before_kept = m_network_request_count - m_network_requests.size();
+    auto total = m_network_request_count - clamp(since.value_or(0), before_kept, m_network_request_count);
+    auto to_skip = m_network_requests.size() - min(total, limit.value_or(default_network_requests_limit));
+    JsonArray requests;
+    for (auto const& [number, kept] : m_network_requests) {
+        if (to_skip > 0) {
+            --to_skip;
+            continue;
+        }
+        requests.must_append(network_request_entry(number, kept, url_of_view));
+    }
+
+    auto answer = message("network_requests"sv);
+    answer.set("request"sv, move(request));
+    answer.set("requests"sv, move(requests));
+    answer.set("next"sv, m_network_request_count);
     answer.set("total"sv, total);
     answer.set("dropped"sv, before_kept - min(before_kept, since.value_or(0)));
     send(answer);

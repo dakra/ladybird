@@ -726,7 +726,7 @@ void EmacsServer::handle_control(JsonObject const& message)
         "reload"sv, "stop"sv, "history"sv, "zoom"sv, "find"sv, "find_step"sv, "edit"sv, "paste"sv,
         "request_selection"sv, "screenshot"sv, "eval"sv, "complete"sv, "click"sv, "fill"sv, "wait_for"sv,
         "wait_for_load"sv, "set_console"sv, "request_console"sv, "request_source"sv, "hints"sv, "hints_narrow"sv,
-        "hints_end"sv, "request_snapshot"sv, "press"sv, "hover"sv
+        "hints_end"sv, "request_snapshot"sv, "press"sv, "hover"sv, "request_network"sv
     };
     if (type->starts_with_bytes("hints"sv) && commands.contains_slow(type->bytes_as_string_view())) {
         // NB: An error that answers a hints message names the session it did.
@@ -809,9 +809,9 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
 
     if (!type.is_one_of("click"sv, "color_picker_closed"sv, "date_picker_closed"sv, "dialog_closed"sv, "eval"sv,
             "external_url_closed"sv, "file_picker_closed"sv, "fill"sv, "history"sv, "hover"sv, "load"sv, "load_html"sv,
-            "permission_closed"sv, "press"sv, "reload"sv, "request_console"sv, "request_selection"sv,
-            "request_snapshot"sv, "request_source"sv, "screenshot"sv, "select_closed"sv, "set_viewport"sv, "stop"sv,
-            "wait_for"sv, "wait_for_load"sv)) {
+            "permission_closed"sv, "press"sv, "reload"sv, "request_console"sv, "request_network"sv,
+            "request_selection"sv, "request_snapshot"sv, "request_source"sv, "screenshot"sv, "select_closed"sv,
+            "set_viewport"sv, "stop"sv, "wait_for"sv, "wait_for_load"sv)) {
         send_error({}, ByteString::formatted("not a message for a control connection: {}", type), move(request));
         return;
     }
@@ -941,6 +941,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("control_pickers"sv);
     features.must_append("control_downloads"sv);
     features.must_append("elements_in_frames"sv);
+    features.must_append("network_requests"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

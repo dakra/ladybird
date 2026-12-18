@@ -2761,6 +2761,12 @@ void ConnectionFromClient::set_has_devtools_client(Web::PageId page_id, bool has
         page->set_has_devtools_client(has_devtools_client);
 }
 
+void ConnectionFromClient::set_reports_network_response_bodies(Web::PageId page_id, bool reports_network_response_bodies)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_reports_network_response_bodies(reports_network_response_bodies);
+}
+
 // The Hub holds the session history, but only learns where the user is in a document once they leave it. Each navigable
 // of the page saves what it would save then, and the Hub hears when all of them have.
 void ConnectionFromClient::save_session_history_entry_states(Web::PageId page_id)
