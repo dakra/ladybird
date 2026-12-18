@@ -733,9 +733,11 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
         return;
     }
 
-    if (!type.is_one_of("click"sv, "dialog_closed"sv, "eval"sv, "fill"sv, "history"sv, "hover"sv, "load"sv,
-            "load_html"sv, "press"sv, "reload"sv, "request_console"sv, "request_selection"sv, "request_snapshot"sv,
-            "request_source"sv, "screenshot"sv, "set_viewport"sv, "stop"sv, "wait_for"sv, "wait_for_load"sv)) {
+    if (!type.is_one_of("click"sv, "color_picker_closed"sv, "date_picker_closed"sv, "dialog_closed"sv, "eval"sv,
+            "external_url_closed"sv, "file_picker_closed"sv, "fill"sv, "history"sv, "hover"sv, "load"sv, "load_html"sv,
+            "permission_closed"sv, "press"sv, "reload"sv, "request_console"sv, "request_selection"sv,
+            "request_snapshot"sv, "request_source"sv, "screenshot"sv, "select_closed"sv, "set_viewport"sv, "stop"sv,
+            "wait_for"sv, "wait_for_load"sv)) {
         send_error({}, ByteString::formatted("not a message for a control connection: {}", type), move(request));
         return;
     }
@@ -861,6 +863,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("control_input"sv);
     features.must_append("control_own_views"sv);
     features.must_append("shut_down"sv);
+    features.must_append("control_pickers"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

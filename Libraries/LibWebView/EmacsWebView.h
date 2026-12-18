@@ -113,11 +113,12 @@ private:
         ExternalURL,
     };
 
-    // Something the client was asked and has yet to answer.
+    // Something the page asks that has yet to be answered, and whether the client that is connected was sent it.
     struct OpenRequest {
         u64 id { 0 };
         RequestKind kind { RequestKind::Dialog };
         JsonObject message;
+        bool client_is_asked { false };
     };
 
     struct BeforeUnload {
@@ -150,8 +151,9 @@ private:
     };
 
     // A click, fill, wait_for or screenshot of an element. The page is asked again while something is in the way,
-    // until the time is over, also when it goes to another document. A wait_for_load is one too, and so is a
-    // dialog_closed of a control connection, which waits as a click does once the dialog is closed.
+    // until the time is over, also when it goes to another document. A wait_for_load is one too, and so is the answer
+    // of a control connection to a dialog or to what else the page asks, which waits as a click does once the page has
+    // the answer.
     struct ElementRequest {
         JsonValue request;
         String type;
@@ -178,6 +180,8 @@ private:
         // The loads the view had begun when the click or other input was sent: the load of a document that had begun
         // by then is not waited for. With none, any load is.
         Optional<u64> loads_before {};
+        // The page has yet to run the tasks that an answer to what it asked has queued.
+        bool awaits_tasks { false };
         // What is left to wait for is a load.
         bool awaits_load { false };
         bool waited_for_load { false };
@@ -341,7 +345,11 @@ private:
     // Asks the client about an alert, a confirmation or a prompt. One that cannot be asked is closed for the page.
     bool open_dialog(Web::PendingDialog, JsonObject);
     void close_pending_dialog(bool accepted, Optional<Utf16String> prompt_response);
+    bool asks_client(RequestKind) const;
+    void ask_client_what_is_open();
+    void close_pickers_of_page();
     Optional<OpenRequest> take_request(RequestKind, JsonObject const& answer);
+    void confirm_answer(StringView type, JsonObject const& answer);
     void withdraw_request(OpenRequest const&);
     void withdraw_requests(RequestKind);
     void withdraw_page_requests();

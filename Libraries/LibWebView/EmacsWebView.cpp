@@ -444,6 +444,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         if (m_active_document_id == document_id)
             return;
         m_active_document_id = document_id;
+        close_pickers_of_page();
         withdraw_page_requests();
         m_requests_failed_ahead.clear();
         end_hint_session(HintSessionEnd::Cancelled);
@@ -677,7 +678,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         }
         m_permission_callbacks.set(*id, move(on_outcome));
         m_permission_requests.set(*id, request);
-        if (m_client_knows_view)
+        if (m_client_knows_view && asks_client(RequestKind::Permission))
             did_show_permission_prompt(request);
     };
 
@@ -844,6 +845,13 @@ void EmacsWebView::add_state_to(JsonObject& answer) const
     answer.set("title"sv, wire_text(title()));
     answer.set("loading"sv, is_loading());
     answer.set("dialog"sv, open_dialog_message());
+    JsonArray pickers;
+    for (auto const& request : m_open_requests) {
+        if (request.kind != RequestKind::Dialog)
+            pickers.must_append(request.message);
+    }
+    if (!pickers.is_empty())
+        answer.set("pickers"sv, move(pickers));
     if (auto status = response_status(); status.has_value())
         answer.set("status"sv, *status);
     if (auto error = load_error(); error.has_value())
@@ -923,6 +931,8 @@ void EmacsWebView::client_went_away()
     end_hint_session(HintSessionEnd::Silently);
     drop_requests_from({});
     m_client_knows_view = false;
+    for (auto& request : m_open_requests)
+        request.client_is_asked = false;
     m_held_messages.clear();
     m_end_of_sent_latest_messages = 0;
     m_frame_in_flight = false;
@@ -988,11 +998,7 @@ void EmacsWebView::client_changed()
     resend_input_method_state();
     if (auto color = page_background_color(); color.alpha() != 0)
         on_page_background_color_change(color);
-    for (auto const& request : m_open_requests) {
-        send(request.message);
-        if (auto permission = m_permission_requests.get(request.id); permission.has_value())
-            did_show_permission_prompt(*permission);
-    }
+    ask_client_what_is_open();
     if (m_console_enabled)
         send_kept_console_messages_to_client();
     schedule_frame_flush();
@@ -1259,6 +1265,7 @@ void EmacsWebView::handle_message(StringView type, JsonObject const& object)
     } else if (type == "set_visibility"sv) {
         m_visible_to_client = object.get_bool("visible"sv).value_or(true);
         update_visibility();
+        ask_client_what_is_open();
     } else if (type == "set_focus"sv) {
         auto focused = object.get_bool("focused"sv).value_or(true);
         set_has_system_focus(focused);
@@ -2386,7 +2393,9 @@ static StringView what_was_done(StringView type)
         return "the key was pressed"sv;
     if (type == "history"sv)
         return "the step through the history was made"sv;
-    return "the dialog was closed"sv;
+    if (type == "dialog_closed"sv)
+        return "the dialog was closed"sv;
+    return "the page has the answer"sv;
 }
 
 void EmacsWebView::handle_element_request(StringView type, JsonObject const& object)
@@ -2510,12 +2519,13 @@ void EmacsWebView::ask_about_element(u64 id)
         // What is waited for: the page that guards a click to say how it ended, or the page to handle the keys of a
         // press and to run the tasks that they queued, then a load that began since they were sent. A wait_for_load
         // waits for any load.
-        if (element.input != 0 && !has_pending_input_event(element.input) && (element.question == 0 || element.asked.ptr() != &page())) {
+        auto has_sent_input = element.awaits_tasks || (element.input != 0 && !has_pending_input_event(element.input));
+        if (has_sent_input && (element.question == 0 || element.asked.ptr() != &page())) {
             element.question = m_server.next_request_id();
             element.asked = page();
             page().async_act_on_element(element.question, "settled"_string, {}, {}, {});
         }
-        auto waits_for_input = element.click != 0 || element.input != 0;
+        auto waits_for_input = element.click != 0 || element.input != 0 || element.awaits_tasks;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
         if (!waits_for_input && !waits_for_load) {
             // The answer says how the page that the view shows was loaded.
@@ -2617,8 +2627,9 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
 
     auto const* answer = result.is_object() ? &result.as_object() : nullptr;
     auto status = answer ? answer->get_string("status"sv).value_or({}) : String {};
-    if (status == "settled"sv && element.input != 0) {
+    if (status == "settled"sv && (element.input != 0 || element.awaits_tasks)) {
         element.input = 0;
+        element.awaits_tasks = false;
         ask_about_element(*id);
         return;
     }
@@ -2717,6 +2728,8 @@ void EmacsWebView::element_request_timed_out(u64 id)
         error = element.type == "press"sv
             ? wire_formatted("the key was pressed, but the page was not done with it after {} ms", milliseconds)
             : wire_formatted("the dialog was closed, but the page was not done with the key that it held up after {} ms", milliseconds);
+    } else if (element.awaits_tasks) {
+        error = wire_formatted("the page was not done with the answer after {} ms", milliseconds);
     } else if (element.awaits_load) {
         error = wire_formatted("{}, but the page still loads after {} ms", what_was_done(element.type), milliseconds);
     } else if (!element.obstacle.is_empty()) {
@@ -2779,10 +2792,11 @@ void EmacsWebView::fail_element_requests(StringView text)
     }
 }
 
+static constexpr Array request_type_names = { "dialog"sv, "select"sv, "file_picker"sv, "color_picker"sv, "date_picker"sv, "permission"sv, "external_url"sv };
+
 Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
 {
-    static constexpr Array type_names = { "dialog"sv, "select"sv, "file_picker"sv, "color_picker"sv, "date_picker"sv, "permission"sv, "external_url"sv };
-    auto type = type_names[to_underlying(kind)];
+    auto type = request_type_names[to_underlying(kind)];
 
     auto id = m_server.next_request_id();
     request.set("type"sv, type);
@@ -2796,8 +2810,10 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
         return {};
     }
 
-    send(request);
-    m_open_requests.append({ id, kind, move(request) });
+    auto client_is_asked = m_client_knows_view && asks_client(kind);
+    if (client_is_asked)
+        send(request);
+    m_open_requests.append({ id, kind, move(request), client_is_asked });
     if (kind == RequestKind::Dialog) {
         m_dialog_opened_at = MonotonicTime::now();
         if (!m_dialog_grace_timer) {
@@ -2847,13 +2863,77 @@ void EmacsWebView::close_pending_dialog(bool accepted, Optional<Utf16String> pro
     }
 }
 
+// A dialog is for whoever can answer it. What else the page of a view with an owner asks came of what a program did
+// there, so the client is asked only while it shows the view.
+bool EmacsWebView::asks_client(RequestKind kind) const
+{
+    return kind == RequestKind::Dialog || !m_owner.has_value() || is_visible_to_client();
+}
+
+// Sends the client what the page asks and the client has yet to be asked: all of it when the client connects, and
+// what was left out for a view that it did not show when it shows the view.
+void EmacsWebView::ask_client_what_is_open()
+{
+    if (!m_client_knows_view)
+        return;
+    for (auto& request : m_open_requests) {
+        if (request.client_is_asked || !asks_client(request.kind))
+            continue;
+        request.client_is_asked = true;
+        send(request.message);
+        if (auto permission = m_permission_requests.get(request.id); permission.has_value())
+            did_show_permission_prompt(*permission);
+    }
+}
+
+// Takes what the page asked for the answer to it. A control connection is told of an answer that names no request
+// or no time to wait, which leaves the request open, and after its answer the client stops asking its user.
 Optional<EmacsWebView::OpenRequest> EmacsWebView::take_request(RequestKind kind, JsonObject const& answer)
 {
+    auto answer_to = echoed(answer, "request"sv);
+    auto is_from_control_connection = EmacsServer::control_connection_of(answer_to).has_value();
+    if (is_from_control_connection) {
+        if (auto wait = EmacsProtocol::element_request_from("dialog_closed"sv, answer); wait.is_error()) {
+            send_error(wait.error().string_literal(), move(answer_to));
+            return {};
+        }
+    }
     auto id = answer.get_u64("id"sv);
     auto index = m_open_requests.find_first_index_if([&](auto const& request) { return request.kind == kind && request.id == id; });
-    if (!index.has_value())
+    if (!index.has_value()) {
+        // NB: The client can answer a request that is gone meanwhile.
+        if (is_from_control_connection)
+            send_error(wire_formatted("the page has no {} with this id", request_type_names[to_underlying(kind)]), move(answer_to));
         return {};
-    return m_open_requests.take(*index);
+    }
+    auto request = m_open_requests.take(*index);
+    if (is_from_control_connection) {
+        auto cancelled = message("request_cancelled"sv);
+        cancelled.set("id"sv, request.id);
+        send(cancelled);
+    }
+    return request;
+}
+
+// Answers the control connection whose message answered what the page asked, once the page has taken the answer and
+// has loaded what that led to.
+void EmacsWebView::confirm_answer(StringView type, JsonObject const& object)
+{
+    auto answer_to = echoed(object, "request"sv);
+    if (!EmacsServer::control_connection_of(answer_to).has_value())
+        return;
+    // NB: take_request() has looked at the time to wait.
+    auto id = add_element_request(move(answer_to), type, MUST(EmacsProtocol::element_request_from("dialog_closed"sv, object)), {});
+    // A page that has crashed runs nothing, and what it asked for the view is answered all the same.
+    if (!page().is_open()) {
+        finish_element_request(id, {});
+        return;
+    }
+    auto& element = m_element_requests.find(id)->value;
+    element.loads_before = m_loads_begun;
+    element.awaits_tasks = true;
+    element.awaits_load = true;
+    ask_about_element(id);
 }
 
 // The request is over without an answer: the client is told to stop asking, and whoever waited for the answer is
@@ -2887,6 +2967,22 @@ void EmacsWebView::withdraw_requests(RequestKind kind)
     }
 }
 
+// Tells the page that nothing was chosen from the list or the picker that it has open. Until then it opens no other,
+// also not for the document that it shows next.
+void EmacsWebView::close_pickers_of_page()
+{
+    for (auto const& request : m_open_requests) {
+        if (request.kind == RequestKind::Select && m_select_dropdown_request_id.has_value())
+            select_dropdown_closed(m_select_dropdown_request_id.release_value(), {});
+        else if (request.kind == RequestKind::FilePicker)
+            file_picker_closed({});
+        else if (request.kind == RequestKind::ColorPicker)
+            color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
+        else if (request.kind == RequestKind::DatePicker)
+            date_picker_closed({});
+    }
+}
+
 // Withdraws what a document asked. Permissions and external URLs are asked for the view, which ends those itself.
 void EmacsWebView::withdraw_page_requests()
 {
@@ -2896,30 +2992,14 @@ void EmacsWebView::withdraw_page_requests()
 
 void EmacsWebView::handle_dialog_closed(JsonObject const& object)
 {
+    auto request = take_request(RequestKind::Dialog, object);
+    if (!request.has_value())
+        return;
     auto answer_to = echoed(object, "request"sv);
-    auto is_from_control_connection = EmacsServer::control_connection_of(answer_to).has_value();
     // The answer to a control connection waits as that of a click does, for the time the message names.
     Optional<EmacsProtocol::ElementRequest> wait;
-    if (is_from_control_connection) {
-        auto parsed = EmacsProtocol::element_request_from("dialog_closed"sv, object);
-        if (parsed.is_error()) {
-            send_error(parsed.error().string_literal(), move(answer_to));
-            return;
-        }
-        wait = parsed.release_value();
-    }
-    auto request = take_request(RequestKind::Dialog, object);
-    if (!request.has_value()) {
-        // NB: The client can answer a dialog that is gone meanwhile.
-        if (is_from_control_connection)
-            send_error("the page has no dialog with this id"sv, move(answer_to));
-        return;
-    }
-    if (is_from_control_connection) {
-        auto cancelled = message("request_cancelled"sv);
-        cancelled.set("id"sv, request->id);
-        send(cancelled);
-    }
+    if (EmacsServer::control_connection_of(answer_to).has_value())
+        wait = MUST(EmacsProtocol::element_request_from("dialog_closed"sv, object));
 
     Optional<HeldUpWait> held_up;
     if (wait.has_value() && m_held_up_wait.has_value() && m_held_up_wait->dialog == request->id)
@@ -2965,30 +3045,43 @@ void EmacsWebView::handle_dialog_closed(JsonObject const& object)
 
 void EmacsWebView::handle_select_closed(JsonObject const& object)
 {
-    if (!take_request(RequestKind::Select, object).has_value() || !m_select_dropdown_request_id.has_value())
+    if (!take_request(RequestKind::Select, object).has_value())
         return;
-    select_dropdown_closed(m_select_dropdown_request_id.release_value(), object.get_u32("item"sv));
+    if (m_select_dropdown_request_id.has_value())
+        select_dropdown_closed(m_select_dropdown_request_id.release_value(), object.get_u32("item"sv));
+    confirm_answer("select_closed"sv, object);
 }
 
 void EmacsWebView::handle_file_picker_closed(JsonObject const& object)
 {
-    if (!take_request(RequestKind::FilePicker, object).has_value())
-        return;
-
+    auto id = object.get_u64("id"sv);
+    auto is_open = any_of(m_open_requests, [&](auto const& request) { return request.kind == RequestKind::FilePicker && request.id == id; });
     Vector<Web::HTML::SelectedFile> files;
-    if (auto paths = object.get_array("paths"sv); paths.has_value()) {
+    Vector<String> unread;
+    if (auto paths = object.get_array("paths"sv); is_open && paths.has_value()) {
         paths->for_each([&](JsonValue const& path) {
             if (!path.is_string())
                 return;
             auto file = create_selected_file(path.as_string().to_byte_string());
             if (file.is_error()) {
-                send_error(wire_formatted("cannot read {}: {}", path.as_string(), file.error()));
+                unread.append(wire_formatted("cannot read {}: {}", path.as_string(), file.error()));
                 return;
             }
             files.append(file.release_value());
         });
     }
+    // A control connection that names a file that cannot be read is told so, and the picker stays open for another
+    // answer. The client's user has chosen, and the page gets the files that can be read.
+    if (auto answer_to = echoed(object, "request"sv); !unread.is_empty() && EmacsServer::control_connection_of(answer_to).has_value()) {
+        send_error(unread.first(), move(answer_to));
+        return;
+    }
+    if (!take_request(RequestKind::FilePicker, object).has_value())
+        return;
+    for (auto const& text : unread)
+        send_error(text);
     file_picker_closed(move(files));
+    confirm_answer("file_picker_closed"sv, object);
 }
 
 void EmacsWebView::handle_color_picker_closed(JsonObject const& object)
@@ -3000,6 +3093,7 @@ void EmacsWebView::handle_color_picker_closed(JsonObject const& object)
     if (auto text = object.get_string("color"sv); text.has_value())
         color = Color::from_string(*text);
     color_picker_update(color, Web::HTML::ColorPickerUpdateState::Closed);
+    confirm_answer("color_picker_closed"sv, object);
 }
 
 void EmacsWebView::handle_date_picker_closed(JsonObject const& object)
@@ -3011,6 +3105,7 @@ void EmacsWebView::handle_date_picker_closed(JsonObject const& object)
     if (auto text = object.get_string("value"sv); text.has_value())
         value = Utf16String::from_utf8(*text);
     date_picker_closed(move(value));
+    confirm_answer("date_picker_closed"sv, object);
 }
 
 void EmacsWebView::handle_permission_closed(JsonObject const& object)
@@ -3020,19 +3115,18 @@ void EmacsWebView::handle_permission_closed(JsonObject const& object)
         return;
 
     m_permission_requests.remove(request->id);
-    auto callback = m_permission_callbacks.take(request->id);
-    if (!callback.has_value())
-        return;
-
-    auto outcome = Web::Permissions::PromptOutcome::Dismissed;
-    auto name = object.get_string("outcome"sv).value_or({});
-    if (name == "allow_once"sv)
-        outcome = Web::Permissions::PromptOutcome::AllowOnce;
-    else if (name == "allow_always"sv)
-        outcome = Web::Permissions::PromptOutcome::AllowAlways;
-    else if (name == "deny"sv)
-        outcome = Web::Permissions::PromptOutcome::Block;
-    (*callback)(outcome);
+    if (auto callback = m_permission_callbacks.take(request->id); callback.has_value()) {
+        auto outcome = Web::Permissions::PromptOutcome::Dismissed;
+        auto name = object.get_string("outcome"sv).value_or({});
+        if (name == "allow_once"sv)
+            outcome = Web::Permissions::PromptOutcome::AllowOnce;
+        else if (name == "allow_always"sv)
+            outcome = Web::Permissions::PromptOutcome::AllowAlways;
+        else if (name == "deny"sv)
+            outcome = Web::Permissions::PromptOutcome::Block;
+        (*callback)(outcome);
+    }
+    confirm_answer("permission_closed"sv, object);
 }
 
 void EmacsWebView::handle_external_url_closed(JsonObject const& object)
@@ -3042,6 +3136,7 @@ void EmacsWebView::handle_external_url_closed(JsonObject const& object)
         return;
     if (auto callback = m_external_url_callbacks.take(request->id); callback.has_value())
         (*callback)(object.get_bool("open"sv).value_or(false));
+    confirm_answer("external_url_closed"sv, object);
 }
 
 void EmacsWebView::did_request_context_menu(ContextMenuRequest request)
