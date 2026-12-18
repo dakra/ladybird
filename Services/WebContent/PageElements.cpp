@@ -5,25 +5,33 @@
  */
 
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/JsonObject.h>
 #include <AK/NeverDestroyed.h>
+#include <LibWeb/ARIA/Roles.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/EventHandler.h>
+#include <LibWeb/Page/GuardedClick.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/Page/Screenshot.h>
 #include <WebContent/PageElements.h>
 #include <WebContent/PageHints.h>
+#include <WebContent/PageOutline.h>
 
 namespace WebContent::PageElements {
 
@@ -293,9 +301,7 @@ Found find(Web::Page& page, Utf16String const& selector, Optional<u64> ref, Read
 
 u64 next_ref(Web::Page& page, u64 first_new_ref)
 {
-    auto& refs = refs_of_pages().ensure(page.client().id());
-    refs.next = max(refs.next, first_new_ref);
-    return refs.next;
+    return max(refs_of_pages().ensure(page.client().id()).next, first_new_ref);
 }
 
 u64 ref_of(Web::Page& page, Web::DOM::Element const& element, u64 first_new_ref)
@@ -343,7 +349,181 @@ static void scroll_into_view(Web::DOM::Element& element, InLocalRoot in_local_ro
     }
 }
 
-JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames)
+// What an element is in on the screen: an element of its document, or the frame of that document.
+static GC::Ptr<Web::DOM::Element> element_around(Web::DOM::Element& element)
+{
+    if (auto* above = element.flat_tree_parent_element())
+        return above;
+    return frame_around(element);
+}
+
+static bool is_dialog(Web::DOM::Element const& element)
+{
+    auto role = element.role_or_default();
+    return role == Web::ARIA::Role::dialog || role == Web::ARIA::Role::alertdialog;
+}
+
+static GC::Ptr<Web::DOM::Element> modal_dialog_of(Web::DOM::Document const& document)
+{
+    auto* dialog = const_cast<Web::HTML::HTMLElement*>(Web::HTML::HTMLElement::blocking_modal_dialog(document));
+    return dialog && shows(*dialog) ? dialog : nullptr;
+}
+
+static bool fills_most_of(Web::CSSPixelRect const& rect, Web::CSSPixelRect const& whole)
+{
+    return rect.width() * 4 >= whole.width() * 3 && rect.height() * 4 >= whole.height() * 3;
+}
+
+// What a node that a mouse event hits is in, up to what a covered element is in too. What does not show is left out,
+// as is what the browser put in an element.
+struct AroundHit {
+    GC::Ptr<Web::DOM::Element> innermost {};
+    GC::Ptr<Web::DOM::Element> outermost {};
+    GC::Ptr<Web::DOM::Element> innermost_dialog {};
+    // The outermost element, or the frame that fills most of it.
+    GC::Ptr<Web::DOM::Element> outermost_or_frame {};
+};
+
+static AroundHit around_hit(Web::DOM::Node& hit, Web::DOM::Element const& covered, HashTable<Web::DOM::Element const*> const& around_covered)
+{
+    AroundHit around;
+    GC::Ptr<Web::DOM::Element> frame;
+    GC::Ptr<Web::DOM::Element> element = as_if<Web::DOM::Element>(hit);
+    if (!element)
+        element = hit.flat_tree_parent_element();
+    for (; element && !around_covered.contains(element.ptr()); element = element_around(*element)) {
+        auto shadow_root = element->containing_shadow_root();
+        if ((shadow_root && shadow_root->is_user_agent_internal()) || !shows(*element))
+            continue;
+        if (!around.innermost)
+            around.innermost = element;
+        if (!around.innermost_dialog && is_dialog(*element))
+            around.innermost_dialog = element;
+        if (auto const* container = as_if<Web::HTML::NavigableContainer>(*element); container && container->content_navigable())
+            frame = element;
+        around.outermost = element;
+    }
+    // NB: What is in a covered frame does not cover it.
+    if (element.ptr() == &covered)
+        return {};
+    around.outermost_or_frame = around.outermost;
+    if (frame) {
+        auto box_of_frame = PageHints::rect_in_local_root(*frame);
+        auto box = PageHints::rect_in_local_root(*around.outermost);
+        if (box_of_frame.has_value() && box.has_value() && fills_most_of(box_of_frame->rect, box->rect))
+            around.outermost_or_frame = frame;
+    }
+    return around;
+}
+
+// What lies over an element, as a user would name what is to be dealt with before the element can be reached, where a
+// mouse event hits a node in the element's place.
+static GC::Ptr<Web::DOM::Element> cover_over(Web::DOM::Element& covered, Web::DOM::Node& hit)
+{
+    HashTable<Web::DOM::Element const*> around_covered;
+    for (GC::Ptr<Web::DOM::Element> around = covered; around; around = element_around(*around))
+        around_covered.set(around.ptr());
+
+    // NB: A mouse event goes through all that a modal dialog blocks.
+    for (GC::Ptr<Web::DOM::Element> blocked = covered; blocked; blocked = frame_around(*blocked)) {
+        if (auto dialog = modal_dialog_of(blocked->document()); dialog && !around_covered.contains(dialog.ptr()))
+            return dialog;
+    }
+
+    auto cover = around_hit(hit, covered, around_covered);
+    if (cover.innermost_dialog || !cover.outermost)
+        return cover.innermost_dialog;
+
+    // A backdrop fills most of the viewport, and is nothing that a user acts on: what a user deals with lies on it, in the
+    // same element, or anywhere when the backdrop is empty.
+    // NB: Some pages give a backdrop a tabindex of -1.
+    auto backdrop = PageHints::rect_in_local_root(*cover.innermost);
+    auto tabindex = Web::HTML::parse_integer(cover.innermost->get_attribute(Web::HTML::AttributeNames::tabindex).value_or({}));
+    if (!backdrop.has_value() || (tabindex.has_value() ? *tabindex >= 0 : cover.innermost->is_focusable()))
+        return cover.outermost_or_frame;
+    Web::CSSPixelRect viewport { {}, backdrop->root->viewport_size() };
+    auto area = backdrop->rect.intersected(viewport);
+    if (!fills_most_of(area, viewport))
+        return cover.outermost_or_frame;
+    auto is_empty = !cover.innermost->first_element_child();
+    GC::Ptr<Web::DOM::Element> on_backdrop;
+    for (auto point : PageHints::points_to_try(area)) {
+        auto hit_on_backdrop = Web::node_hit_from_local_root(backdrop->root, point);
+        auto on_top = hit_on_backdrop ? around_hit(*hit_on_backdrop, covered, around_covered) : AroundHit {};
+        if (on_top.innermost_dialog && (is_empty || on_top.outermost == cover.outermost))
+            return on_top.innermost_dialog;
+        if (!on_backdrop && on_top.outermost && (on_top.outermost->first_element_child() || is<Web::HTML::NavigableContainer>(*on_top.outermost)))
+            on_backdrop = on_top.outermost_or_frame;
+    }
+    return on_backdrop && !cover.outermost->first_element_child() ? on_backdrop : cover.outermost_or_frame;
+}
+
+GC::Ptr<Web::DOM::Element> cover_of_page(Web::Page& page)
+{
+    if (!page.has_local_traversable())
+        return nullptr;
+    GC::Ref<Web::HTML::LocalNavigable> root = *page.local_traversable();
+    auto document = root->active_document();
+    if (!document)
+        return nullptr;
+    if (auto dialog = modal_dialog_of(*document))
+        return dialog;
+
+    // The innermost element around a node that is hit which lies over the page.
+    auto over_the_page = [&](Web::DOM::Node& hit) -> GC::Ptr<Web::DOM::Element> {
+        GC::Ptr<Web::DOM::Element> element = as_if<Web::DOM::Element>(hit);
+        if (!element)
+            element = hit.flat_tree_parent_element();
+        for (; element; element = element_around(*element)) {
+            if (&element->document() != document.ptr())
+                continue;
+            auto style = element->computed_style();
+            if (element->rendered_in_top_layer() || (style && style->position() == Web::CSS::Positioning::Fixed))
+                return element;
+        }
+        return nullptr;
+    };
+
+    HashTable<Web::DOM::Element const*> covers;
+    auto size = root->viewport_size();
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            auto hit = Web::node_hit_from_local_root(root, { size.width() * (2 * column + 1) / 6, size.height() * (2 * row + 1) / 6 });
+            auto cover = hit ? over_the_page(*hit) : nullptr;
+            if (!cover)
+                return nullptr;
+            covers.set(cover.ptr());
+        }
+    }
+
+    // NB: A page can have all that it shows in elements that are fixed to the viewport. What it hides from sight alone,
+    //     as a link for a screen reader or a transparent input, does not count as covered.
+    auto is_seen_without = [&](Web::DOM::Element& element) {
+        auto place = PageHints::rect_in_local_root(element);
+        if (!place.has_value() || place->rect.width() < 3 || place->rect.height() < 3 || !element.check_visibility({ .opacity_property = true, .visibility_property = true }))
+            return false;
+        for (GC::Ptr<Web::DOM::Element> around = element; around; around = element_around(*around)) {
+            if (covers.contains(around.ptr()))
+                return false;
+        }
+        return true;
+    };
+    GC::Ptr<Web::DOM::Element> cover;
+    document->for_each_shadow_including_inclusive_descendant([&](Web::DOM::Node& node) {
+        auto* element = as_if<Web::DOM::Element>(node);
+        if (!element || !element->is_focusable() || !is_seen_without(*element))
+            return Web::TraversalDecision::Continue;
+        auto hit = PageHints::node_hit_at_middle_of(page, *element);
+        auto over = hit ? over_the_page(*hit) : nullptr;
+        if (!over || !covers.contains(over.ptr()))
+            return Web::TraversalDecision::Continue;
+        cover = cover_over(*element, *hit);
+        return cover ? Web::TraversalDecision::Break : Web::TraversalDecision::Continue;
+    });
+    return cover;
+}
+
+JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames, u64 first_new_ref)
 {
     // A key that goes where the focus is needs a page that takes it.
     if (action == "ready"sv) {
@@ -421,6 +601,10 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
         auto covered = answer("covered"sv);
         if (auto navigable = element->document().navigable())
             covered.set("navigable"sv, PageHints::name_of_root(page, navigable->local_root()));
+        auto hit = PageHints::node_hit_at_middle_of(page, *element);
+        if (auto cover = hit ? cover_over(*element, *hit) : nullptr)
+            covered.set("by"sv, PageOutline::name_of(page, *cover, first_new_ref));
+        covered.set("next_ref"sv, next_ref(page, first_new_ref));
         return covered;
     }
     auto position = page.css_to_device_point(point->point);

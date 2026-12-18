@@ -447,6 +447,52 @@ static void append_states(StringBuilder& builder, NodeData const& node)
     append_if(node.is_invalid, "invalid"sv);
 }
 
+// Adds what the line of an element begins with, up to its ref.
+static void append_head(StringBuilder& builder, Web::Page& page, NodeData const& node, Web::DOM::Element* element, StringView name, u64 first_new_ref)
+{
+    if (!node.role.is_empty())
+        builder.append(node.role.view());
+    else if (auto const* input = as_if<Web::HTML::HTMLInputElement>(element))
+        builder.append(input->type().view());
+    else if (element && is_a_word_for_an_element(element->lowercased_local_name().view()))
+        builder.append(element->lowercased_local_name().view());
+    else
+        builder.append("element"sv);
+    if (!name.is_empty()) {
+        builder.append(' ');
+        append_quoted(builder, name);
+    }
+    if (element)
+        builder.appendff(" ref=e{}", PageElements::ref_of(page, *element, first_new_ref));
+}
+
+static String placeholder_of(Web::DOM::Element const& element)
+{
+    if (!is<Web::HTML::HTMLInputElement>(element) && !is<Web::HTML::HTMLTextAreaElement>(element))
+        return {};
+    auto placeholder = element.get_attribute(Web::HTML::AttributeNames::placeholder);
+    return placeholder.has_value() ? normalized(placeholder->to_utf8()) : String {};
+}
+
+String name_of(Web::Page& page, Web::DOM::Element& element, u64 first_new_ref)
+{
+    static constexpr size_t maximum_code_points = 100;
+
+    element.document().update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
+    auto node = Web::DOM::build_accessibility_node_data_of_element(element);
+    auto name = normalized(node.name);
+    if (name.is_empty() && !element.first_element_child())
+        name = normalized(element.text_content().value_or({}).to_utf8());
+    if (name.is_empty())
+        name = placeholder_of(element);
+    if (auto code_points = name.code_points(); code_points.length() > maximum_code_points)
+        name = MUST(String::formatted("{}…", code_points.unicode_substring_view(0, maximum_code_points).as_string()));
+
+    StringBuilder builder;
+    append_head(builder, page, node, &element, name, first_new_ref);
+    return MUST(builder.to_string());
+}
+
 JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Optional<u64> ref, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames, u64 first_new_ref)
 {
     auto answer = [](StringView status) {
@@ -616,27 +662,10 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
             }
             name = MUST(text.to_string());
         }
-        if (name.is_empty() && element && (is<Web::HTML::HTMLInputElement>(*element) || is<Web::HTML::HTMLTextAreaElement>(*element))) {
-            if (auto placeholder = element->get_attribute(Web::HTML::AttributeNames::placeholder); placeholder.has_value()) {
-                auto text = placeholder->to_utf8();
-                name = normalized(text);
-            }
-        }
+        if (name.is_empty() && element)
+            name = placeholder_of(*element);
 
-        if (!node.role.is_empty())
-            builder.append(node.role.view());
-        else if (auto const* input = as_if<Web::HTML::HTMLInputElement>(element))
-            builder.append(input->type().view());
-        else if (element && is_a_word_for_an_element(element->lowercased_local_name().view()))
-            builder.append(element->lowercased_local_name().view());
-        else
-            builder.append("element"sv);
-        if (!name.is_empty()) {
-            builder.append(' ');
-            append_quoted(builder, name);
-        }
-        if (element)
-            builder.appendff(" ref=e{}", PageElements::ref_of(page, *element, first_new_ref));
+        append_head(builder, page, node, element, name, first_new_ref);
         if (auto level = node.heading_level > 0 ? node.heading_level : node.hierarchical_level; level > 0)
             builder.appendff(" level={}", level);
         if (!node.details->url.is_empty()) {
@@ -673,6 +702,10 @@ JsonValue outline(Web::Page& page, Optional<Utf16String> const& selector, Option
     auto outline = answer("outline"sv);
     outline.set("text"sv, MUST(builder.to_string()));
     outline.set("frames"sv, move(frames_to_ask_for));
+    if (!root && !frame.has_value()) {
+        if (auto cover = PageElements::cover_of_page(page))
+            outline.set("covered_by"sv, name_of(page, *cover, first_new_ref));
+    }
     outline.set("next_ref"sv, PageElements::next_ref(page, first_new_ref));
     return outline;
 }

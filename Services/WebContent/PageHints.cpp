@@ -383,7 +383,7 @@ struct HitPoint {
 
 // The points of a visible box a hit test tries, cheapest first: the middle, the corners and the middles of the edges
 // just inside, then a grid over the rest.
-static Vector<CSSPixelPoint, 34> points_to_try(CSSPixelRect const& box)
+Vector<CSSPixelPoint, 34> points_to_try(CSSPixelRect const& box)
 {
     Vector<CSSPixelPoint, 34> points;
     CSSPixels inset_x = min<CSSPixels>(box.width() / 2, 2);
@@ -938,6 +938,19 @@ Optional<PointInRoot> hit_point_in_local_root(Web::Page& page, Web::DOM::Element
     if (!hit_point.has_value())
         return {};
     return PointInRoot { hit_point->point, placement->root };
+}
+
+GC::Ptr<Web::DOM::Node> node_hit_at_middle_of(Web::Page& page, Web::DOM::Element& element)
+{
+    auto placement = placement_of(element.document());
+    if (!placement.has_value())
+        return {};
+    for (auto const& rect : client_rects_of(element)) {
+        auto visible = rect.translated(placement->offset).intersected(placement->clip);
+        if (visible.width() >= 1 && visible.height() >= 1)
+            return Web::node_hit_from_local_root(placement->root, page.device_to_css_point(page.css_to_device_point(visible.center())));
+    }
+    return {};
 }
 
 Optional<RectInRoot> rect_in_local_root(Web::DOM::Element& element)

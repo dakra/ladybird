@@ -2223,7 +2223,7 @@ void ConnectionFromClient::evaluate_script(Web::PageId page_id, u64 request_id, 
     });
 }
 
-void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Optional<u64> ref, Utf16String text, Optional<Web::HTML::CrossProcessId> frame, Vector<Web::HTML::CrossProcessId> hidden_frames)
+void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, String action, Utf16String selector, Optional<u64> ref, Utf16String text, Optional<Web::HTML::CrossProcessId> frame, Vector<Web::HTML::CrossProcessId> hidden_frames, u64 first_new_ref)
 {
     // NB: The tasks that the keys of a press queued, such as the navigation of a form that they sent, run before this
     //     one.
@@ -2239,7 +2239,7 @@ void ConnectionFromClient::act_on_element(Web::PageId page_id, u64 request_id, S
     }
 
     auto page = this->page(page_id);
-    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, ref, text, frame, hidden_frames) : JsonValue {};
+    auto result = page.has_value() ? PageElements::act(page->page(), action, selector, ref, text, frame, hidden_frames, first_new_ref) : JsonValue {};
     async_did_act_on_element(page_id, request_id, move(result));
 }
 

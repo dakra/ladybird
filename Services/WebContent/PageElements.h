@@ -44,6 +44,11 @@ u64 ref_of(Web::Page&, Web::DOM::Element const&, u64 first_new_ref);
 // The least ref that the page would give next.
 u64 next_ref(Web::Page&, u64 first_new_ref);
 
+// What lies over the page's top-level document wherever the viewport shows it, with something that a user acts on
+// behind it: a modal dialog, or what is fixed to the viewport, as a consent message with its backdrop. It is the
+// element that the "covered" of act() names.
+GC::Ptr<Web::DOM::Element> cover_of_page(Web::Page&);
+
 // Acts on the element that find() finds, for the UI process, which asks again while the answer says what is in the way:
 // what find() tells, "disabled", "read_only", "covered" or "unfocused". The action is that of a message of the Emacs
 // protocol: "wait_for" and "fill" answer "done", and so do "press" once the element has the focus and "hover" once the
@@ -52,15 +57,17 @@ u64 next_ref(Web::Page&, u64 first_new_ref);
 // "click" with the point to click in the device pixels of the viewport of the local root that the element is in, that
 // root as "navigable" (PageHints::name_of_root) and the element as "node", and "screenshot" answers "node" with the
 // element, the root, and as "in_frame" whether the element is in another document than the top-level one of the page. A
-// "covered" for a click or a hover names the root too. An answer of "bad_selector", "not_fillable", "no_option" or
-// "not_taken" is final, and so is "stale" when no process of the page has the ref.
+// "covered" for a click or a hover names the root too, and as "by" what lies over the element, when something does
+// (PageOutline::name_of()): the dialog that a user would deal with, or else the outermost element that does not have
+// the covered one in it, or the frame that fills it. It has the "next_ref" of an outline. An answer of "bad_selector",
+// "not_fillable", "no_option" or "not_taken" is final, and so is "stale" when no process of the page has the ref.
 // Three actions are about no element. "ready" answers "done" when nothing holds the page up. "place_frames" is about
 // the frames in the documents of this process whose documents other processes host: it tells the UI process where
 // each one is that shows, which the process that hosts the frame's document learns from it, and answers "done" with
 // the others as "hidden", by their navigables. "show_frame" scrolls the frame of this process that holds the navigable
 // into view, with the frames around it, tells where it is, and answers "done".
 // The process answers "settled" itself, once the tasks that were queued when it was asked have run.
-JsonValue act(Web::Page&, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames);
+JsonValue act(Web::Page&, StringView action, Utf16String const& selector, Optional<u64> ref, Utf16String const& text, Optional<Web::HTML::CrossProcessId> frame, ReadonlySpan<Web::HTML::CrossProcessId> hidden_frames, u64 first_new_ref);
 
 // Names the Compositor the frame of the screenshot that the UI process asked it for: where the boxes of the element are
 // in the local root that its document is in, once the frames of this process around the element show it. That is for

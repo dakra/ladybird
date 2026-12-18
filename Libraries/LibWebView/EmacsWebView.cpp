@@ -2918,7 +2918,7 @@ void EmacsWebView::ask_about_element(u64 id)
         if (has_sent_input && (element.question == 0 || element.asked.ptr() != &settling)) {
             element.question = m_server.next_request_id();
             element.asked = settling;
-            settling.async_act_on_element(element.question, "settled"_string, {}, {}, {}, {}, {});
+            settling.async_act_on_element(element.question, "settled"_string, {}, {}, {}, {}, {}, 0);
         }
         auto waits_for_input = element.click != 0 || element.input != 0 || element.awaits_tasks;
         auto waits_for_load = is_wait_for_load ? load_is_under_way() : element.awaits_load && load_is_under_way(element.loads_before);
@@ -3023,6 +3023,11 @@ void EmacsWebView::retry_element_request(u64 id)
 // that it does not hold up what the other pages have.
 static constexpr auto frame_page_grace = AK::Duration::from_milliseconds(500);
 
+// NB: The refs that a page gives beyond these for one answer are not kept from the pages that are asked later. A click
+//     and a hover give one at most, to what covers the element.
+static constexpr u64 refs_for_an_outline = 1'000'000;
+static constexpr u64 refs_for_a_cover = 1;
+
 void EmacsWebView::ask_next_page_about_element(u64 id)
 {
     auto& element = m_element_requests.find(id)->value;
@@ -3037,12 +3042,12 @@ void EmacsWebView::ask_next_page_about_element(u64 id)
     if (element.has_grace)
         element.retry->start(frame_page_grace);
     if (element.places_frames) {
-        asked->async_act_on_element(element.question, "place_frames"_string, {}, {}, {}, {}, {});
+        asked->async_act_on_element(element.question, "place_frames"_string, {}, {}, {}, {}, {}, 0);
         return;
     }
     if (element.type == "request_snapshot"sv) {
         auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
-        asked->async_outline_page(element.question, move(selector), element.ref, {}, hidden_frames_of(element, asked), keep_refs_for_outline(element));
+        asked->async_outline_page(element.question, move(selector), element.ref, {}, hidden_frames_of(element, asked), keep_refs_for_answer(element, refs_for_an_outline));
         return;
     }
     // A page of frames is first asked whether it has the element, and only the one that has it is told what to do with
@@ -3051,7 +3056,7 @@ void EmacsWebView::ask_next_page_about_element(u64 id)
     act_on_element_of(element, asked);
 }
 
-void EmacsWebView::act_on_element_of(ElementRequest const& element, WebContentPage& asked)
+void EmacsWebView::act_on_element_of(ElementRequest& element, WebContentPage& asked)
 {
     auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
     auto action = element.type;
@@ -3062,7 +3067,8 @@ void EmacsWebView::act_on_element_of(ElementRequest const& element, WebContentPa
     else if (element.type == "fill"sv && !element.keys.is_empty())
         action = "type"_string;
     auto text = element.finds ? Utf16String {} : Utf16String::from_utf8(element.text);
-    asked.async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, move(text), {}, hidden_frames_of(element, asked));
+    auto first_new_ref = action.is_one_of("click"sv, "hover"sv) ? keep_refs_for_answer(element, refs_for_a_cover) : 0;
+    asked.async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, move(text), {}, hidden_frames_of(element, asked), first_new_ref);
 }
 
 Vector<Web::HTML::CrossProcessId> EmacsWebView::hidden_frames_of(ElementRequest const& element, WebContentPage const& page) const
@@ -3098,7 +3104,7 @@ void EmacsWebView::show_next_frame(u64 id)
             continue;
         element.question = m_server.next_request_id();
         element.asked = shown.around;
-        shown.around->async_act_on_element(element.question, "show_frame"_string, {}, {}, {}, shown.frame, {});
+        shown.around->async_act_on_element(element.question, "show_frame"_string, {}, {}, {}, shown.frame, {}, 0);
         element.has_grace = true;
         element.retry->start(frame_page_grace);
         return;
@@ -3113,21 +3119,18 @@ void EmacsWebView::show_next_frame(u64 id)
     ask_next_page_about_element(id);
 }
 
-// NB: The refs that a page gives beyond these for one outline are not kept from the pages that are asked later.
-static constexpr u64 refs_for_an_outline = 1'000'000;
-
-u64 EmacsWebView::keep_refs_for_outline(ElementRequest& element)
+u64 EmacsWebView::keep_refs_for_answer(ElementRequest& element, u64 count)
 {
-    element.first_new_ref = m_next_ref;
-    m_next_ref += refs_for_an_outline;
-    return element.first_new_ref;
+    element.kept_refs = ElementRequest::RunOfRefs { m_next_ref, count };
+    m_next_ref += count;
+    return element.kept_refs->first;
 }
 
-void EmacsWebView::did_give_refs(ElementRequest const& element, u64 next_ref)
+void EmacsWebView::did_give_refs(ElementRequest::RunOfRefs kept, u64 next_ref)
 {
-    if (m_next_ref == element.first_new_ref + refs_for_an_outline)
-        m_next_ref = element.first_new_ref;
-    m_next_ref = max(m_next_ref, min(next_ref, element.first_new_ref + refs_for_an_outline));
+    if (m_next_ref == kept.first + kept.count)
+        m_next_ref = kept.first;
+    m_next_ref = max(m_next_ref, min(next_ref, kept.first + kept.count));
 }
 
 void EmacsWebView::ask_for_next_frame_of_outline(u64 id)
@@ -3148,7 +3151,7 @@ void EmacsWebView::ask_for_next_frame_of_outline(u64 id)
                 continue;
             element.question = m_server.next_request_id();
             element.asked = host;
-            host->async_outline_page(element.question, {}, {}, frame, {}, keep_refs_for_outline(element));
+            host->async_outline_page(element.question, {}, {}, frame, {}, keep_refs_for_answer(element, refs_for_an_outline));
             element.has_grace = true;
             element.retry->start(frame_page_grace);
             return;
@@ -3165,6 +3168,8 @@ void EmacsWebView::finish_outline(u64 id)
     auto snapshot = message("snapshot"sv);
     snapshot.set("text"sv, MUST(String::from_utf8(piece.text)));
     snapshot.set("total"sv, static_cast<u64>(outline.bytes().size()));
+    if (element.outline->covered_by.has_value())
+        snapshot.set("covered_by"sv, wire_text(element.outline->covered_by->bytes_as_string_view()));
     if (piece.next.has_value())
         snapshot.set("next"sv, *piece.next);
     finish_element_request(id, {}, {}, move(snapshot));
@@ -3191,7 +3196,7 @@ String EmacsWebView::element_error(ElementRequest const& element, StringView obs
     if (obstacle == "read_only"sv)
         return wire_formatted("{} is read-only", found);
     if (obstacle == "covered"sv)
-        return wire_formatted("{} is covered", found);
+        return element.covered_by.has_value() ? wire_formatted("{} is covered by {}", found, *element.covered_by) : wire_formatted("{} is covered", found);
     if (obstacle == "moved"sv)
         return wire_formatted("{} moved or was covered before each click, so nothing was clicked", found);
     if (obstacle == "unfocused"sv)
@@ -3248,10 +3253,10 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         ask_next_page_about_element(*id);
         return;
     }
-    // NB: A page that gives no outline has given no ref, unless it has yet to answer.
-    if (element.type == "request_snapshot"sv && in_time) {
-        if (auto next_ref = status == "outline"sv ? answer->get_u64("next_ref"sv) : Optional<u64> { element.first_new_ref }; next_ref.has_value())
-            did_give_refs(element, *next_ref);
+    // NB: A page that gives no outline and tells of no cover has given no ref, unless it has yet to answer.
+    if (auto kept = exchange(element.kept_refs, {}); kept.has_value() && in_time) {
+        if (auto next_ref = status.is_one_of("outline"sv, "covered"sv) ? answer->get_u64("next_ref"sv) : Optional<u64> { kept->first }; next_ref.has_value())
+            did_give_refs(*kept, *next_ref);
     }
 
     // The outline of a frame's document goes below the line of the frame. A page that has none to give leaves the
@@ -3361,6 +3366,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
             return;
         }
         element.obstacle = move(status);
+        element.covered_by = answer ? answer->get_string("by"sv).copy() : Optional<String> {};
         element.retry->start(element_retry_interval);
         return;
     }
@@ -3371,7 +3377,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
 
     if (status == "outline"sv && element.type == "request_snapshot"sv) {
         if (auto part = EmacsProtocol::parse_outline_answer(*answer); !part.is_error()) {
-            element.outline = ElementRequest::Outline { {}, {}, {}, 0, 0 };
+            element.outline = ElementRequest::Outline { {}, {}, {}, 0, 0, answer->get_string("covered_by"sv).copy() };
             element.outline->parts.append(move(part.value().part));
             element.outline->hosts.append(page);
             ask_for_next_frame_of_outline(*id);

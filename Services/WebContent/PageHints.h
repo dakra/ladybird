@@ -55,6 +55,11 @@ struct PointInRoot {
     GC::Ref<Web::HTML::LocalNavigable> root;
 };
 Optional<PointInRoot> hit_point_in_local_root(Web::Page&, Web::DOM::Element&);
+// Points of a box to try with a hit test: the middle, then points just inside the corners and the edges, then 25 spread
+// over the box.
+Vector<Web::CSSPixelPoint, 34> points_to_try(Web::CSSPixelRect const& box);
+// What a mouse event would hit in the middle of the first box of the element that shows any of itself.
+GC::Ptr<Web::DOM::Node> node_hit_at_middle_of(Web::Page&, Web::DOM::Element&);
 // What holds the boxes of the element, in the viewport of the local root that its document is in.
 struct RectInRoot {
     Web::CSSPixelRect rect;

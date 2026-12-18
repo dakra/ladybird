@@ -214,8 +214,12 @@ private:
         Vector<FrameToShow> frames_to_show {};
         RefPtr<WebContentPage> page_with_element {};
         bool has_shown_frames { false };
-        // The least ref that the page that is asked for an outline may give.
-        u64 first_new_ref { 0 };
+        // The refs that the page that is asked may give, while it has yet to tell which it gave.
+        struct RunOfRefs {
+            u64 first { 0 };
+            u64 count { 0 };
+        };
+        Optional<RunOfRefs> kept_refs {};
         // The outline of a request_snapshot from its first part on, while the pages that host the documents of its
         // frames are asked for theirs: the frame that is asked for, the page that gave each part, and the frames that
         // were asked for.
@@ -225,6 +229,8 @@ private:
             HashTable<Web::HTML::CrossProcessId> asked_for;
             size_t part { 0 };
             size_t frame { 0 };
+            // What lies over the page.
+            Optional<String> covered_by {};
         };
         Optional<Outline> outline {};
         // The loads the view had begun when the click or other input was sent: the load of a document that had begun
@@ -249,6 +255,8 @@ private:
         bool waited_for_load { false };
         // What was in the way the last time the page answered.
         String obstacle {};
+        // What lies over an element that is covered, when the page told it.
+        Optional<String> covered_by {};
         // The views that the page has opened since the click was sent or the dialog answered, and why it got no view
         // for a window.
         Vector<u32> opened {};
@@ -389,7 +397,7 @@ private:
     Vector<NonnullRefPtr<WebContentPage>> pages_with_documents() const;
     bool hosts_a_document(WebContentPage const&) const;
     // Sends the page the question of the request: whether it has the element, or what to do with it.
-    void act_on_element_of(ElementRequest const&, WebContentPage&);
+    void act_on_element_of(ElementRequest&, WebContentPage&);
     void show_next_frame(u64 id);
     void ask_for_next_frame_of_outline(u64 id);
     void finish_outline(u64 id);
@@ -606,13 +614,13 @@ private:
     WebContentPage const* m_page_of_requests { nullptr };
     HashMap<u64, PendingRequest> m_pending_requests;
     HashMap<u64, ElementRequest> m_element_requests;
-    // The least ref that no snapshot of the view has given an element: a page gives none below it, so that the refs of
-    // the pages that the view has shown are all different. A page that is asked for an outline has a run of refs from
-    // there on to itself, and those that it did not give are the next ones again, unless another page was asked
-    // meanwhile.
+    // The least ref that no answer about the view has given an element: a page gives none below it, so that the refs of
+    // the pages that the view has shown are all different. A page that is asked for an outline, or for a click or a
+    // hover, which can tell what covers the element, has a run of refs from there on to itself, and those that it did
+    // not give are the next ones again, unless another page was asked meanwhile.
     u64 m_next_ref { 1 };
-    u64 keep_refs_for_outline(ElementRequest&);
-    void did_give_refs(ElementRequest const&, u64 next_ref);
+    u64 keep_refs_for_answer(ElementRequest&, u64 count);
+    void did_give_refs(ElementRequest::RunOfRefs, u64 next_ref);
     // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
     // or none when the page had reported it, with what the page has reported since, and the load and the requests
     // after it. The dialog_closed of a control connection that answers the dialog goes on waiting for it.
