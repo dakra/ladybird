@@ -316,7 +316,9 @@ static String normalized(StringView text)
     StringBuilder builder;
     auto has_space_before = false;
     for (auto code_point : Utf8View { text }) {
-        if (code_point == ' ' || is_unicode_control(code_point) || code_point == 0xa0 || code_point == 0x2028 || code_point == 0x2029) {
+        // NB: AK's is_unicode_control() takes the tilde for a control character.
+        auto is_space_or_control = code_point <= 0x20 || (code_point >= 0x7f && code_point <= 0xa0) || code_point == 0x2028 || code_point == 0x2029;
+        if (is_space_or_control) {
             has_space_before = !builder.is_empty();
             continue;
         }
