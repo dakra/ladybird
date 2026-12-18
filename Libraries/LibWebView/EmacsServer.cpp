@@ -716,6 +716,22 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
         handle_close_view(command);
         return;
     }
+    if (type == "shut_down"sv) {
+        if (auto client = m_control_clients.get(connection); client.has_value() && client->has_own_views_only) {
+            send_error({}, "shut_down is not for a connection that has its own views only"sv, move(request));
+            return;
+        }
+        dbgln("Emacs: a control connection shuts the server down");
+        JsonObject done;
+        done.set("type"sv, "done"sv);
+        done.set("request"sv, move(request));
+        send(done);
+        // NB: This runs in a callback of a connection, and shut_down() closes them all.
+        Core::deferred_invoke([this] {
+            shut_down();
+        });
+        return;
+    }
 
     if (!type.is_one_of("click"sv, "dialog_closed"sv, "eval"sv, "fill"sv, "history"sv, "hover"sv, "load"sv,
             "load_html"sv, "press"sv, "reload"sv, "request_console"sv, "request_selection"sv, "request_snapshot"sv,
@@ -844,6 +860,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("control_popups"sv);
     features.must_append("control_input"sv);
     features.must_append("control_own_views"sv);
+    features.must_append("shut_down"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;
