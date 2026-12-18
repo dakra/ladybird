@@ -112,7 +112,12 @@ static JsonValue pick(Web::HTML::HTMLInputElement& input, Utf16String const& tex
     return answer("done"sv);
 }
 
-static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String const& text)
+enum class TypedByKeys : u8 {
+    No,
+    Yes,
+};
+
+static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String const& text, TypedByKeys typed_by_keys)
 {
     if (auto* select = as_if<Web::HTML::HTMLSelectElement>(element)) {
         focus(element);
@@ -133,6 +138,9 @@ static JsonValue fill(Web::Page& page, Web::DOM::Element& element, Utf16String c
         return pick(*input, text);
     auto& navigable = *element.document().navigable();
     navigable.select_all();
+    // NB: The UI process sends the keys that type the text, of which the first takes the place of what is selected.
+    if (typed_by_keys == TypedByKeys::Yes)
+        return answer("selected"sv);
     navigable.event_handler().insert_typed_text(text);
     page.client().page_did_change_input_method_context();
     return answer("done"sv);
@@ -393,8 +401,8 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
     auto is_hover = action == "hover"sv;
     if (!is_hover && element->is_actually_disabled())
         return answer("disabled"sv);
-    if (action == "fill"sv)
-        return fill(page, *element, text);
+    if (action.is_one_of("fill"sv, "type"sv))
+        return fill(page, *element, text, action == "type"sv ? TypedByKeys::Yes : TypedByKeys::No);
     if (action == "press"sv) {
         focus(*element);
         return answer(has_focus(page, *element) ? "done"sv : "unfocused"sv);

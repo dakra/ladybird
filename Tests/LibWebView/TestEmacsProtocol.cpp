@@ -833,6 +833,39 @@ TEST_CASE(element_requests_have_a_ref_in_place_of_a_selector)
     EXPECT(element_request_of("fill"sv, R"({"ref":"e1"})"sv).is_error());
 }
 
+TEST_CASE(fill_requests_with_keys_have_a_key_for_each_character)
+{
+    EXPECT(MUST(element_request_of("fill"sv, R"({"selector":"#q","text":"aB"})"sv)).keys.is_empty());
+    EXPECT(MUST(element_request_of("fill"sv, R"({"selector":"#q","text":"aB","keys":false})"sv)).keys.is_empty());
+
+    auto typed = MUST(element_request_of("fill"sv, R"({"selector":"#q","text":"aB é\n~","keys":true})"sv));
+    EXPECT_EQ(typed.text, "aB é\n~"_string);
+    EXPECT_EQ(typed.keys.size(), 6u);
+    EXPECT_EQ(typed.keys[5].code_point, 0x7eu);
+    EXPECT(typed.keys[0].code == KeyCode::Key_A);
+    EXPECT_EQ(typed.keys[0].code_point, 0x61u);
+    EXPECT(typed.keys[1].code == KeyCode::Key_B);
+    EXPECT_EQ(typed.keys[1].code_point, 0x42u);
+    EXPECT(typed.keys[2].code == KeyCode::Key_Space);
+    EXPECT(typed.keys[3].code == KeyCode::Key_Invalid);
+    EXPECT_EQ(typed.keys[3].code_point, 0xe9u);
+    EXPECT(typed.keys[4].code == KeyCode::Key_Return);
+
+    // No text is the key that deletes what the field holds.
+    auto emptied = MUST(element_request_of("fill"sv, R"({"selector":"#q","text":"","keys":true})"sv));
+    EXPECT_EQ(emptied.keys.size(), 1u);
+    EXPECT(emptied.keys[0].code == KeyCode::Key_Backspace);
+
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":"a","keys":1})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":"a","keys":null})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":"a\rb","keys":true})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":"a\u001bb","keys":true})"sv).is_error());
+    // A tab and a backspace are keys, which would do to the page what the text does not say.
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":"a\tb","keys":true})"sv).is_error());
+    EXPECT(element_request_of("fill"sv, R"({"selector":"#q","text":"a\bb","keys":true})"sv).is_error());
+    EXPECT(!element_request_of("fill"sv, R"({"selector":"#q","text":"a\rb"})"sv).is_error());
+}
+
 TEST_CASE(press_requests_have_a_key)
 {
     auto return_key = key_from("Return"sv).release_value();

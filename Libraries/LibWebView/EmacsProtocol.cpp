@@ -136,16 +136,19 @@ Optional<u64> ref_from(StringView ref)
     return ref.substring_view(1).to_number<u64>(TrimWhitespace::No);
 }
 
+static Optional<Key> key_that_types(u32 code_point)
+{
+    auto code = Web::UIEvents::code_point_to_key_code(code_point);
+    // NB: A control character that no key types is none.
+    if (code == KeyCode::Key_Invalid && is_unicode_control(code_point))
+        return {};
+    return Key { code, code_point };
+}
+
 Optional<Key> key_from(StringView name)
 {
-    if (Utf8View characters { name }; characters.length() == 1) {
-        auto code_point = *characters.begin();
-        auto code = Web::UIEvents::code_point_to_key_code(code_point);
-        // NB: A control character that no key types is none.
-        if (code == KeyCode::Key_Invalid && is_unicode_control(code_point))
-            return {};
-        return Key { code, code_point };
-    }
+    if (Utf8View characters { name }; characters.length() == 1)
+        return key_that_types(*characters.begin());
 
     auto code = key_code_from_name(name);
     if (!code.has_value() || code == KeyCode::Key_Invalid)
@@ -198,6 +201,24 @@ ErrorOr<ElementRequest> element_request_from(StringView type, JsonObject const& 
         if (!text.has_value())
             return Error::from_string_literal("fill needs a text");
         request.text = text.release_value();
+        if (object.has("keys"sv)) {
+            auto types = object.get_bool("keys"sv);
+            if (!types.has_value())
+                return Error::from_string_literal("the keys of a fill is true or false");
+            if (*types) {
+                // NB: The text that the field holds is selected when the keys come, so Backspace leaves none.
+                if (request.text.is_empty())
+                    request.keys.append(key_from("Backspace"sv).release_value());
+                for (auto code_point : request.text.code_points()) {
+                    // NB: A tab would move the focus, and what follows it would go to another field.
+                    //     AK's is_unicode_control() takes the tilde for a control character.
+                    auto is_control = is_ascii_c0_control(code_point) || (code_point >= 0x7f && code_point <= 0x9f);
+                    if (code_point != '\n' && is_control)
+                        return Error::from_string_literal("the text of a fill with keys has a control character that is no line break");
+                    request.keys.append(key_that_types(code_point).release_value());
+                }
+            }
+        }
     }
     if (type == "press"sv) {
         auto name = object.get_string("key"sv);

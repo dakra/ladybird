@@ -2739,6 +2739,8 @@ static StringView what_was_done(StringView type)
         return "the click was made"sv;
     if (type == "press"sv)
         return "the key was pressed"sv;
+    if (type == "fill"sv)
+        return "the text was typed"sv;
     if (type == "history"sv)
         return "the step through the history was made"sv;
     if (type == "dialog_closed"sv)
@@ -2787,6 +2789,7 @@ u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsP
             .text = move(element.text),
             .key = element.key,
             .modifiers = element.modifiers,
+            .keys = move(element.keys),
             .offset = element.offset,
             .limit = element.limit,
             .path = move(path),
@@ -3047,6 +3050,8 @@ void EmacsWebView::act_on_element_of(ElementRequest const& element, WebContentPa
         action = "wait_for"_string;
     else if (element.type == "press"sv && !selector.has_value() && !element.ref.has_value())
         action = "ready"_string;
+    else if (element.type == "fill"sv && !element.keys.is_empty())
+        action = "type"_string;
     auto text = element.finds ? Utf16String {} : Utf16String::from_utf8(element.text);
     asked.async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, move(text), {}, hidden_frames_of(element, asked));
 }
@@ -3318,11 +3323,21 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         finish_element_request(*id, {});
         return;
     }
-    if (status == "done"sv && element.type == "press"sv) {
+    // A fill with keys has its text typed once the field has the focus and all of its text is selected.
+    auto types_the_text = status == "selected"sv && element.type == "fill"sv;
+    if (types_the_text || (status == "done"sv && element.type == "press"sv)) {
         element.loads_before = m_loads_begun;
         element.requests_before = m_network_request_count;
-        enqueue_input_event(key_event(Web::KeyEvent::Type::KeyDown, element.key.code, element.key.code_point, element.modifiers));
-        enqueue_input_event(key_event(Web::KeyEvent::Type::KeyUp, element.key.code, element.key.code_point, element.modifiers));
+        auto press = [&](EmacsProtocol::Key const& key, Web::UIEvents::KeyModifier modifiers) {
+            enqueue_input_event(key_event(Web::KeyEvent::Type::KeyDown, key.code, key.code_point, modifiers));
+            enqueue_input_event(key_event(Web::KeyEvent::Type::KeyUp, key.code, key.code_point, modifiers));
+        };
+        if (types_the_text) {
+            for (auto const& key : element.keys)
+                press(key, Web::UIEvents::KeyModifier::Mod_None);
+        } else {
+            press(element.key, element.modifiers);
+        }
         element.input = next_input_event_id() - 1;
         element.input_page = focused_navigable_host();
         element.awaits_load = true;
@@ -3422,9 +3437,10 @@ void EmacsWebView::element_request_timed_out(u64 id)
             ? wire_formatted("the click was not over within {} ms", milliseconds)
             : wire_formatted("the dialog was closed, but the click that it held up was not over within {} ms", milliseconds);
     } else if (element.input != 0) {
-        error = element.type == "press"sv
-            ? wire_formatted("the key was pressed, but the page was not done with it after {} ms", milliseconds)
-            : wire_formatted("the dialog was closed, but the page was not done with the key that it held up after {} ms", milliseconds);
+        if (element.type.is_one_of("press"sv, "fill"sv))
+            error = wire_formatted("{}, but the page was not done with it after {} ms", what_was_done(element.type), milliseconds);
+        else
+            error = wire_formatted("the dialog was closed, but the page was not done with the key that it held up after {} ms", milliseconds);
     } else if (element.awaits_tasks) {
         error = wire_formatted("the page was not done with the answer after {} ms", milliseconds);
     } else if (auto download = download_under_way(element); download.has_value()) {

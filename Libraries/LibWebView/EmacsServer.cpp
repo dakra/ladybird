@@ -942,6 +942,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("control_downloads"sv);
     features.must_append("elements_in_frames"sv);
     features.must_append("network_requests"sv);
+    features.must_append("fill_keys"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;

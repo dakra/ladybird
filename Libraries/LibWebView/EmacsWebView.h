@@ -169,6 +169,8 @@ private:
         // The key of a press, and what is held with it.
         EmacsProtocol::Key key {};
         Web::UIEvents::KeyModifier modifiers { Web::UIEvents::KeyModifier::Mod_None };
+        // The keys that type the text of a fill with keys.
+        Vector<EmacsProtocol::Key> keys;
         // The part of the outline that a request_snapshot asks for.
         u64 offset { 0 };
         u64 limit { 0 };
