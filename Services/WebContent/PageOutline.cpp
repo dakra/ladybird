@@ -11,6 +11,7 @@
 #include <AK/StringBuilder.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -63,6 +64,20 @@ static Web::DOM::Element* element_of(NodeData const& node)
     return as_if<Web::DOM::Element>(Web::DOM::Node::from_unique_id(Web::UniqueNodeID { node.id }));
 }
 
+// Whether the cursor over an element is the one over a link.
+static bool has_a_pointer(Web::DOM::Element const& element)
+{
+    auto style = element.computed_style();
+    if (!style)
+        return false;
+    // NB: The images of a cursor come before its keyword.
+    for (auto const& cursor : style->cursor()) {
+        if (!cursor.is_cursor_value)
+            return static_cast<Web::CSS::CursorPredefined>(cursor.predefined) == Web::CSS::CursorPredefined::Pointer;
+    }
+    return false;
+}
+
 // Whether a generic element is one that a user acts on.
 static bool takes_input(NodeData const& node)
 {
@@ -70,7 +85,14 @@ static bool takes_input(NodeData const& node)
         || node.expanded_state != NodeData::ExpandedState::NotApplicable || node.pressed_state != NodeData::PressedState::NotApplicable)
         return true;
     auto const* element = element_of(node);
-    return element && (element->is_focusable() || element->has_attribute(Web::HTML::AttributeNames::onclick));
+    if (!element)
+        return false;
+    if (element->is_focusable() || element->has_attribute(Web::HTML::AttributeNames::onclick))
+        return true;
+    // An element that a script makes one to click has the cursor of a link as a rule. What is in it inherits the
+    // cursor, and is not what is clicked. An element without a box is not one that a click finds.
+    auto const* above = element->flat_tree_parent_element();
+    return !element->has_display_contents() && has_a_pointer(*element) && !(above && has_a_pointer(*above));
 }
 
 // An element that is there for what is in it.
