@@ -221,7 +221,7 @@ static ErrorOr<ByteString> write_private_file(Optional<ByteString> const& path, 
 NonnullOwnPtr<EmacsWebView> EmacsWebView::create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, EmacsServer& server, u32 id, Optional<CanonicalTraversable&> traversable)
 {
     auto view = adopt_own(*new EmacsWebView(move(theme), viewport_size, device_pixel_ratio, server, id));
-    // NB: A view renders only while a client is there to see it.
+    // NB: update_visibility() says when the page renders.
     MUST(view->initialize_tab(Web::HTML::VisibilityState::Hidden, traversable));
     view->set_presents_from_cpu_memory(true);
     // The view keeps what the consoles of its pages output, for who asks later.
@@ -962,21 +962,29 @@ void EmacsWebView::client_went_away()
     update_visibility();
 }
 
-// A view is visible while a client knows it and has not hidden it. Without a client, nobody sees a page, so none
-// renders; the visibility the last client chose comes back for the next one. A screenshot needs the page to render too.
+// A view is visible to a client that knows it and has not hidden it; the visibility the last client chose comes back
+// for the next one. Its page renders then, and while a screenshot of it is being taken. The page of a view with an
+// owner always renders: to its scripts a page that a program works on is in no background tab, whose animation frames
+// and observers do not run and whose timers are slowed.
 void EmacsWebView::update_visibility()
 {
     if (is_visible_to_client())
         schedule_frame_flush();
     else
         stop_sending_frame();
-
-    auto visible = is_visible_to_client() || m_pending_screenshot.has_value();
-    if (visible == m_shown)
-        return;
-    m_shown = visible;
-    set_system_visibility_state(visible ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     release_hidden_frame_buffers();
+    // NB: The pages of a view with an owner may capture while a client shows the view.
+    if (m_owner.has_value()) {
+        traversable().for_each_hosting_page([](WebContentPage& page) {
+            page.client().update_capture_permissions();
+        });
+    }
+
+    auto renders = is_visible_to_client() || m_pending_screenshot.has_value() || m_owner.has_value();
+    if (renders == m_renders)
+        return;
+    m_renders = renders;
+    set_system_visibility_state(renders ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
 }
 
 void EmacsWebView::stop_sending_frame()
@@ -986,11 +994,11 @@ void EmacsWebView::stop_sending_frame()
     m_server.stop_sending_frames(*this);
 }
 
-// A hidden view needs no segment and no pixels to compress until it is shown, when it sends a whole frame anyway. The
-// segment goes once the client is done with the frame in it.
+// A view that no client is shown needs no segment and no pixels to compress until it is shown, when it sends a whole
+// frame anyway. The segment goes once the client is done with the frame in it.
 void EmacsWebView::release_hidden_frame_buffers()
 {
-    if (m_shown || m_frame_in_flight)
+    if (is_visible_to_client() || m_frame_in_flight)
         return;
     m_shared_frame_buffer = nullptr;
     m_retired_shared_frame_buffer = nullptr;
@@ -1847,8 +1855,10 @@ void EmacsWebView::handle_request_console(JsonObject const& object)
 void EmacsWebView::set_owner(Optional<String> owner)
 {
     m_owner = move(owner);
-    if (m_owner.has_value())
+    if (m_owner.has_value()) {
         page().async_set_reports_network_response_bodies(true);
+        update_visibility();
+    }
 }
 
 void EmacsWebView::prepare_page_for_navigable(WebContentPage& page)

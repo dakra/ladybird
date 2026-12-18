@@ -1792,6 +1792,9 @@ bool WebContentClient::page_may_capture(WebContentPage const& page, Web::Permiss
     auto tab_view = view->tab_view();
     if (!tab_view.has_value())
         return false;
+    // NB: A tab can render without a user who sees it, and the renderer does not refuse its pages then.
+    if (!tab_view->is_shown_to_a_user())
+        return false;
 
     // The top-level document's origin, which a popup on about:blank has from its opener; only a file page is left with
     // an opaque one, and reads its own grant by URL.

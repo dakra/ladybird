@@ -50,6 +50,8 @@ public:
     // The view of a control connection is hidden until the client shows it.
     void hide_from_client() { m_visible_to_client = false; }
     bool is_visible_to_client() const { return m_client_knows_view && m_visible_to_client; }
+    // NB: The page of a view with an owner is visible to its scripts while no client shows the view.
+    virtual bool is_shown_to_a_user() const override { return !m_owner.has_value() || is_visible_to_client(); }
     // The dialog that the page waits in, as the client was asked about it, or null.
     JsonValue open_dialog_message() const;
     // How the load of the page that the view shows ended: the reason when the browser's error page stands in for it,
@@ -462,8 +464,8 @@ private:
     Optional<String> m_owner;
     // Whether the client wants the view shown, as it last said with set_visibility.
     bool m_visible_to_client { true };
-    // Whether the view renders, which it does while it is visible to a client or a screenshot of it is being taken.
-    bool m_shown { false };
+    // Whether the page renders and is visible to its scripts.
+    bool m_renders { false };
 
     bool m_state_scheduled { false };
     String m_last_sent_state;

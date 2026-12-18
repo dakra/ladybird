@@ -3134,7 +3134,8 @@ static Optional<WebAuthenticationDocumentFacts> web_authentication_document_fact
             found.is_secure_context = is_trustworthy(ancestor->active_document().origin());
         // NB: A page that the user does not see does not get to ask them things, such as with the prompt of the
         //     platform, which shows over whatever the user is doing.
-        found.is_visible = navigable.top_level_traversable().system_visibility_state() == Web::HTML::VisibilityState::Visible;
+        auto const* view = page.view_if_exists();
+        found.is_visible = navigable.top_level_traversable().system_visibility_state() == Web::HTML::VisibilityState::Visible && view && view->is_shown_to_a_user();
         found.is_allowed_by_permissions_policy = Web::PermissionsPolicy::check_permissions_policy(document->permissions_policy(), feature, document->origin(), document->origin()) == Web::PermissionsPolicy::FeatureValue::Enabled;
         facts = found;
         return IterationDecision::Break;
