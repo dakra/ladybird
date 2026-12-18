@@ -2665,6 +2665,9 @@ void EmacsWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u6
     VERIFY(next_input_event_id() == first_id + 3);
 }
 
+static constexpr auto element_retry_interval = AK::Duration::from_milliseconds(100);
+static constexpr auto input_retry_interval = AK::Duration::from_milliseconds(5);
+
 void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_id, bool clicked)
 {
     // NB: The processes guarding the click of an element say how it ended, as they do for a hint: the one that has the
@@ -2688,7 +2691,16 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
         auto& element = m_element_requests.find(*element_id)->value;
         if (!clicked) {
             cancel(element.guards);
-            finish_element_request(*element_id, element.type == "click"sv ? "the element moved or was covered before the click"_string : "the dialog was closed, but the click that it held up did not reach its element"_string);
+            if (element.type != "click"sv) {
+                finish_element_request(*element_id, "the dialog was closed, but the click that it held up did not reach its element"_string);
+                return;
+            }
+            // Nothing was clicked: the press was dropped, or cancelled when the release missed. The element is looked
+            // for again, as one that is covered: a page that puts in what it fetched moves what is below.
+            element.click = 0;
+            element.guards.clear();
+            element.obstacle = "moved"_string;
+            element.retry->start(element_retry_interval);
             return;
         }
         if (element.asked.ptr() != &page)
@@ -2728,9 +2740,6 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
     }
     send_hint_error("the element moved or was covered before the click, so nothing was activated"sv, JsonValue { finished.session_id });
 }
-
-static constexpr auto element_retry_interval = AK::Duration::from_milliseconds(100);
-static constexpr auto input_retry_interval = AK::Duration::from_milliseconds(5);
 
 // What a message did to the page before it waited, for the error that tells what did not follow.
 static StringView what_was_done(StringView type)
@@ -3183,6 +3192,8 @@ String EmacsWebView::element_error(ElementRequest const& element, StringView obs
         return wire_formatted("{} is read-only", found);
     if (obstacle == "covered"sv)
         return wire_formatted("{} is covered", found);
+    if (obstacle == "moved"sv)
+        return wire_formatted("{} moved or was covered before each click, so nothing was clicked", found);
     if (obstacle == "unfocused"sv)
         return wire_formatted("{} does not keep the focus", found);
     if (obstacle == "dialog"sv)
