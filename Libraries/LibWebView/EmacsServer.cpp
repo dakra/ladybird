@@ -156,6 +156,7 @@ EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTranspo
     };
 
     m_transport->on_control_connection_closed = [this](u64 connection) {
+        m_control_clients.remove(connection);
         for (auto& view : m_views)
             view->control_connection_closed(connection);
     };
@@ -410,7 +411,7 @@ bool EmacsServer::send(JsonObject const& message)
             answer.remove("request"sv);
             if (auto own_request = request->as_object().get("request"sv); own_request.has_value())
                 answer.set("request"sv, *own_request);
-            if (auto const* view = with_state ? view_with_id(answer.get_u32("view"sv)) : nullptr)
+            if (auto const* view = with_state ? view_with_id(answer.get_u32("view"sv)) : nullptr; view && reaches(*request, *view))
                 view->add_state_to(answer);
             return EmacsProtocol::encode_control_record(answer);
         };
@@ -495,6 +496,15 @@ i64 EmacsServer::viewport_area_left_for(EmacsWebView const* view) const
     return area;
 }
 
+bool EmacsServer::reaches(JsonValue const& request, EmacsWebView const& view) const
+{
+    auto connection = control_connection_of(request);
+    auto client = connection.has_value() ? m_control_clients.get(*connection) : Optional<ControlClient const&> {};
+    if (!client.has_value() || !client->has_own_views_only)
+        return true;
+    return view.owner().has_value() && *view.owner() == client->name;
+}
+
 EmacsWebView* EmacsServer::view_with_id(Optional<u32> view_id)
 {
     if (!view_id.has_value())
@@ -544,6 +554,7 @@ EmacsWebView* EmacsServer::open_view(Badge<EmacsWebView>, EmacsWebView& opener, 
 
     auto& view = create_view(opener.viewport_size(), opener.device_pixel_ratio(), traversable);
     view.did_get_opened_by(opener.id());
+    view.set_owner(opener.owner());
     opener.did_open_view(view.id());
     if (is_hidden)
         view.hide_from_client();
@@ -668,7 +679,10 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
     JsonObject request;
     request.set(control_connection_key, connection);
     if (type == "control_hello"sv) {
-        dbgln("Emacs: control connection of '{}'", message.get_string("client"sv).value_or({}));
+        auto name = message.get_string("client"sv).value_or({});
+        dbgln("Emacs: control connection of '{}'", name);
+        // NB: A connection is what its first control_hello said.
+        m_control_clients.set(connection, { move(name), message.get_string("views"sv).value_or({}) == "own"sv }, AK::HashSetExistingEntryBehavior::Keep);
         auto answer = welcome();
         answer.set("request"sv, move(request));
         send(answer);
@@ -688,7 +702,10 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
         return;
     }
     if (type == "request_browsing_history"sv) {
-        handle_request_browsing_history(command);
+        if (auto client = m_control_clients.get(connection); client.has_value() && client->has_own_views_only)
+            send_error({}, "the browsing history is not for a connection that has its own views only"sv, move(request));
+        else
+            handle_request_browsing_history(command);
         return;
     }
     if (type == "create_view"sv) {
@@ -708,7 +725,7 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
     }
     auto view_id = message.get_u32("view"sv);
     auto* view = view_with_id(view_id);
-    if (!view) {
+    if (!view || !reaches(request, *view)) {
         send_error(view_id, "unknown view"sv, move(request));
         return;
     }
@@ -724,8 +741,14 @@ void EmacsServer::handle_request_views(JsonObject const& message)
     }
     JsonArray views;
     for (auto const& view : m_views) {
+        if (!reaches(request, *view))
+            continue;
         auto description = view->description();
         description.set("visible"sv, view->is_visible_to_client());
+        if (auto const& owner = view->owner(); owner.has_value())
+            description.set("owner"sv, *owner);
+        else
+            description.set("owner"sv, JsonValue {});
         if (auto opener = view->opener(); opener.has_value())
             description.set("opener"sv, *opener);
         else
@@ -820,6 +843,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("snapshot"sv);
     features.must_append("control_popups"sv);
     features.must_append("control_input"sv);
+    features.must_append("control_own_views"sv);
     welcome.set("features"sv, move(features));
     welcome.set("max_views"sv, static_cast<u64>(m_maximum_views));
     return welcome;
@@ -855,8 +879,10 @@ void EmacsServer::handle_create_view(JsonObject const& message)
     auto& view = create_view(viewport.value().size, viewport.value().device_pixel_ratio);
 
     // The client did not ask for a view that a control connection makes: it hears of it, and shows it or does not.
-    auto is_for_client = !control_connection_of(request).has_value();
+    auto connection = control_connection_of(request);
+    auto is_for_client = !connection.has_value();
     if (!is_for_client) {
+        view.set_owner(m_control_clients.get(*connection).map([](auto const& client) { return client.name; }).value_or({}));
         view.hide_from_client();
         auto added = view.description();
         added.set("type"sv, "view_added"sv);
@@ -883,6 +909,8 @@ void EmacsServer::handle_close_view(JsonObject const& message)
     auto is_for_control_connection = control_connection_of(request).has_value();
     auto view_id = message.get_u32("view"sv);
     auto* view = view_with_id(view_id);
+    if (view && !reaches(request, *view))
+        view = nullptr;
     if (!view) {
         // NB: A view its page closed was announced closed to the client already.
         if (is_for_control_connection || !view_id.has_value() || *view_id >= m_next_view_id)

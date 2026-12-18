@@ -98,6 +98,12 @@ private:
         bool takes_popups { false };
     };
 
+    // What a control connection said of itself in its first control_hello.
+    struct ControlClient {
+        String name;
+        bool has_own_views_only { false };
+    };
+
     EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport>, size_t maximum_views, NonnullOwnPtr<HistoryStore>);
 
     void handle_control(JsonObject const&);
@@ -119,6 +125,9 @@ private:
     void handle_request_browsing_history(JsonObject const&);
 
     EmacsWebView* view_with_id(Optional<u32>);
+    // Whether the sender of the request has the view: a control connection that asked for its own views has those of
+    // its name.
+    bool reaches(JsonValue const& request, EmacsWebView const&) const;
     EmacsWebView* view_of(ViewImplementation const*);
     EmacsWebView& create_view(Web::DevicePixelSize, double device_pixel_ratio, Optional<CanonicalTraversable&> = {});
     void remove_view(u32 view_id);
@@ -139,6 +148,7 @@ private:
     u64 m_next_request_id { 1 };
     u64 m_screenshots_taken { 0 };
     ClientState m_client;
+    HashMap<u64, ControlClient> m_control_clients;
     // The directory for downloads that the last hello named, which stays when its client goes away.
     Optional<ByteString> m_download_directory;
     // The view whose page asked where to save the download that is added next, and the views of the downloads.

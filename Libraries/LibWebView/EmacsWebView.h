@@ -93,6 +93,9 @@ public:
     void did_get_opened_by(u32 opener) { m_opener = opener; }
     // The view whose page opened this one, which may be closed by now.
     Optional<u32> opener() const { return m_opener; }
+    // The name of the control connection that made the view, or that made the one whose page opened it.
+    void set_owner(Optional<String> owner) { m_owner = move(owner); }
+    Optional<String> const& owner() const { return m_owner; }
     // What the page did with a window that it asked for: the answers to the messages that wait tell it.
     void did_open_view(u32 view);
     void did_refuse_window(String reason);
@@ -361,6 +364,7 @@ private:
     // view is sent.
     bool m_client_knows_view { false };
     Optional<u32> m_opener;
+    Optional<String> m_owner;
     // Whether the client wants the view shown, as it last said with set_visibility.
     bool m_visible_to_client { true };
     // Whether the view renders, which it does while it is visible to a client or a screenshot of it is being taken.
