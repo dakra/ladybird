@@ -283,7 +283,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         if (bitmap.has_value()) {
             auto png = Gfx::PNGWriter::encode(*bitmap);
             if (png.is_error() || png.value().size() > maximum_favicon_bytes) {
-                dbgln("Emacs: view {}: not sending a favicon that cannot be encoded or is too large", m_id);
+                dbgln("zweipunkt: view {}: not sending a favicon that cannot be encoded or is too large", m_id);
             } else if (auto base64 = encode_base64(png.value()); !base64.is_error()) {
                 favicon.set("png"sv, base64.release_value());
             }
@@ -1091,7 +1091,7 @@ void EmacsWebView::flush_frame()
     Gfx::IntSize frame_size { min(frame->size.width(), bitmap->width()), min(frame->size.height(), bitmap->height()) };
     if (auto result = send_frame(*bitmap, frame_size, frame->device_pixel_ratio); result.is_error()) {
         // What the frame would have shown is sent with the next one, whole.
-        dbgln("Emacs: view {}: cannot send a frame: {}", m_id, result.error());
+        dbgln("zweipunkt: view {}: cannot send a frame: {}", m_id, result.error());
         m_frame_needs_full = true;
         m_remaining_bands.clear();
     }
@@ -1161,7 +1161,7 @@ ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize f
     if (m_server.client_uses_shared_memory()) {
         auto announced_new_segment = write_frame_to_shared_memory(bitmap, frame_size, rect, (flags & EmacsProtocol::frame_flag_full) != 0);
         if (announced_new_segment.is_error()) {
-            dbgln("Emacs: view {}: cannot share a frame in memory: {}", m_id, announced_new_segment.error());
+            dbgln("zweipunkt: view {}: cannot share a frame in memory: {}", m_id, announced_new_segment.error());
         } else {
             encoding = EmacsProtocol::FrameEncoding::Shm;
             m_remaining_bands.clear();
@@ -1229,7 +1229,7 @@ ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize f
     // Whole frames are rare, and their cost is what a slow connection or a large view shows first.
     if (flags & EmacsProtocol::frame_flag_full) {
         static constexpr Array encoding_names = { "raw"sv, "zstd"sv, "shm"sv };
-        dbgln("Emacs: view {}: whole frame {}x{}@{} as {}: {} bytes in {} ms", m_id, frame_size.width(), frame_size.height(), device_pixel_ratio, encoding_names[to_underlying(encoding)], record.size(), (MonotonicTime::now() - encoding_started).to_milliseconds());
+        dbgln("zweipunkt: view {}: whole frame {}x{}@{} as {}: {} bytes in {} ms", m_id, frame_size.width(), frame_size.height(), device_pixel_ratio, encoding_names[to_underlying(encoding)], record.size(), (MonotonicTime::now() - encoding_started).to_milliseconds());
     }
 
     ++m_frame_seq;
@@ -1494,7 +1494,7 @@ void EmacsWebView::handle_key(JsonObject const& object)
         if (auto key_code = EmacsProtocol::key_code_from_name(*name); key_code.has_value())
             key = *key_code;
         else
-            dbgln("Emacs: view {}: unknown key name '{}'", m_id, *name);
+            dbgln("zweipunkt: view {}: unknown key name '{}'", m_id, *name);
     }
 
     u32 code_point = 0;
@@ -2280,7 +2280,7 @@ void EmacsWebView::save_screenshot(PendingScreenshot const& screenshot, Gfx::Bit
         auto png = TRY(Gfx::PNGWriter::encode(rect == bitmap.rect() ? bitmap : *TRY(bitmap.cropped(rect))));
         ByteString default_name;
         if (!screenshot.path.has_value())
-            default_name = ByteString::formatted("ladybird-emacs-{}-screenshot-{}", getpid(), m_server.next_screenshot_number());
+            default_name = ByteString::formatted("zweipunkt-{}-screenshot-{}", getpid(), m_server.next_screenshot_number());
         return write_private_file(screenshot.path, default_name, ".png"sv, png);
     };
 
@@ -2335,7 +2335,7 @@ void EmacsWebView::handle_hints(JsonObject const& object)
     auto timeout = Core::Timer::create_single_shot(hint_answer_timeout, [weak_this = make_weak_ptr<EmacsWebView>(), serial] {
         if (!weak_this || !weak_this->m_hint_session.has_value() || weak_this->m_hint_session->serial != serial || weak_this->m_hint_session->listed)
             return;
-        dbgln("Emacs: view {}: a page did not answer a hints request in time", weak_this->m_id);
+        dbgln("zweipunkt: view {}: a page did not answer a hints request in time", weak_this->m_id);
         weak_this->end_hint_session(HintSessionEnd::Cancelled);
     });
     m_hint_session = HintSession {
@@ -2384,7 +2384,7 @@ void EmacsWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonV
 
     auto host = session.pages.find_first_index_if([&](auto const& asked) { return asked.ptr() == &page; });
     if (auto answer = EmacsProtocol::parse_hint_answer(result); answer.is_error())
-        dbgln("Emacs: view {}: a page answered a hints request with something unusable: {}", m_id, answer.error());
+        dbgln("zweipunkt: view {}: a page answered a hints request with something unusable: {}", m_id, answer.error());
     else
         session.answers.append({ *host, answer.release_value() });
 
@@ -2397,7 +2397,7 @@ void EmacsWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonV
     session.grace = Core::Timer::create_single_shot(hint_answer_grace, [weak_this = make_weak_ptr<EmacsWebView>(), serial = session.serial] {
         if (!weak_this || !weak_this->m_hint_session.has_value() || weak_this->m_hint_session->serial != serial || weak_this->m_hint_session->listed)
             return;
-        dbgln("Emacs: view {}: listing hints without {} page(s) that did not answer", weak_this->m_id, weak_this->m_hint_session->pages_to_answer.size());
+        dbgln("zweipunkt: view {}: listing hints without {} page(s) that did not answer", weak_this->m_id, weak_this->m_hint_session->pages_to_answer.size());
         weak_this->list_hints();
     });
     session.grace->start();
@@ -3581,7 +3581,7 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
 
     // What the client cannot be asked, the page is not left waiting for.
     if (EmacsProtocol::encode_control_record(request).is_error()) {
-        dbgln("Emacs: view {}: a {} request does not fit a record", m_id, type);
+        dbgln("zweipunkt: view {}: a {} request does not fit a record", m_id, type);
         send_error(wire_formatted("a {} request of the page does not fit a record", type));
         return {};
     }

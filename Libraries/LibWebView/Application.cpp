@@ -426,7 +426,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 #if !defined(AK_OS_WINDOWS)
     // A server started in the background tells the process that waits for it why it did not start.
     if (result.is_error())
-        EmacsTransport::notify_starter(ByteString::formatted("Unable to start the Emacs server: {}", result.error()));
+        EmacsTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", result.error()));
 #endif
     return result;
 }
@@ -520,7 +520,7 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
 
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Optional,
-        .help_string = "Run Ladybird without a browser window. Mode may be 'screenshot' (default), 'layout-tree', 'text', 'manual', 'terminal', or 'emacs'.",
+        .help_string = "Run Ladybird without a browser window. Mode may be 'screenshot' (default), 'layout-tree', 'text', 'manual', 'terminal', or 'server'.",
         .long_name = "headless",
         .value_name = "mode",
         .accept_value = [&](StringView value) {
@@ -538,8 +538,8 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
 #if !defined(AK_OS_WINDOWS)
             else if (value.equals_ignoring_ascii_case("terminal"sv))
                 headless_mode = HeadlessMode::Terminal;
-            else if (value.equals_ignoring_ascii_case("emacs"sv))
-                headless_mode = HeadlessMode::Emacs;
+            else if (value.equals_ignoring_ascii_case("server"sv))
+                headless_mode = HeadlessMode::Server;
 #endif
 
             return headless_mode.has_value();
@@ -551,12 +551,12 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
     args_parser.add_option(window_width, "Set viewport width in pixels (default: 800) (currently only supported for headless mode)", "window-width", 0, "pixels");
     args_parser.add_option(window_height, "Set viewport height in pixels (default: 600) (currently only supported for headless mode)", "window-height", 0, "pixels");
     args_parser.add_option(device_pixel_ratio, "Set the device pixel ratio (default: 1) (only supported for headless terminal mode)", "device-pixel-ratio", 0, "ratio");
-    args_parser.add_option(emacs_socket_path, "Serve the Emacs client on a Unix socket instead of stdio (only supported for headless emacs mode)", "emacs-socket", 0, "path");
-    args_parser.add_option(emacs_default_socket, "Serve the Emacs client on the Unix socket $XDG_RUNTIME_DIR/ladybird-emacs.sock, or without XDG_RUNTIME_DIR, ladybird-emacs-<uid>/ladybird-emacs.sock in $TMPDIR or /tmp (only supported for headless emacs mode)", "emacs-default-socket");
-    args_parser.add_option(emacs_socket_activation, "Serve the Emacs client on the listening Unix socket that systemd or launchd made for this process (only supported for headless emacs mode)", "emacs-socket-activation");
-    args_parser.add_option(emacs_background, "Serve the Emacs client in the background, and exit once its socket accepts connections (only supported for headless emacs mode)", "emacs-background");
-    args_parser.add_option(emacs_log_path, "Write log output to the given file (only supported for headless emacs mode)", "emacs-log", 0, "path");
-    args_parser.add_option(emacs_maximum_views, "Serve at most this many views at a time, from 1 to 64 (default: 16) (only supported for headless emacs mode)", "emacs-max-views", 0, "count");
+    args_parser.add_option(emacs_socket_path, "Serve the client on a Unix socket instead of stdio (only supported for headless server mode)", "server-socket", 0, "path");
+    args_parser.add_option(emacs_default_socket, "Serve the client on the Unix socket $XDG_RUNTIME_DIR/zweipunkt.sock, or without XDG_RUNTIME_DIR, zweipunkt-<uid>/zweipunkt.sock in $TMPDIR or /tmp (only supported for headless server mode)", "server-default-socket");
+    args_parser.add_option(emacs_socket_activation, "Serve the client on the listening Unix socket that systemd or launchd made for this process (only supported for headless server mode)", "server-socket-activation");
+    args_parser.add_option(emacs_background, "Serve the client in the background, and exit once its socket accepts connections (only supported for headless server mode)", "server-background");
+    args_parser.add_option(emacs_log_path, "Write log output to the given file (only supported for headless server mode)", "server-log", 0, "path");
+    args_parser.add_option(emacs_maximum_views, "Serve at most this many views at a time, from 1 to 64 (default: 16) (only supported for headless server mode)", "server-max-views", 0, "count");
     args_parser.add_option(certificates, "Path to a certificate file", "certificate", 'C', "certificate");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
@@ -800,36 +800,36 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
         m_browser_options.emacs_socket_path = *emacs_socket_path;
 #if !defined(AK_OS_WINDOWS)
     if (emacs_socket_activation) {
-        if (headless_mode != HeadlessMode::Emacs)
-            return Error::from_string_literal("--emacs-socket-activation needs --headless=emacs");
+        if (headless_mode != HeadlessMode::Server)
+            return Error::from_string_literal("--server-socket-activation needs --headless=server");
         if (emacs_socket_path.has_value() || emacs_default_socket)
-            return Error::from_string_literal("--emacs-socket-activation cannot be given with --emacs-socket or --emacs-default-socket");
+            return Error::from_string_literal("--server-socket-activation cannot be given with --server-socket or --server-default-socket");
         if (emacs_background)
-            return Error::from_string_literal("--emacs-socket-activation and --emacs-background cannot be given together");
+            return Error::from_string_literal("--server-socket-activation and --server-background cannot be given together");
         m_browser_options.emacs_socket_activation = true;
     }
     if (emacs_default_socket) {
         if (emacs_socket_path.has_value())
-            return Error::from_string_literal("--emacs-socket and --emacs-default-socket cannot be given together");
-        if (headless_mode != HeadlessMode::Emacs)
-            return Error::from_string_literal("--emacs-default-socket needs --headless=emacs");
+            return Error::from_string_literal("--server-socket and --server-default-socket cannot be given together");
+        if (headless_mode != HeadlessMode::Server)
+            return Error::from_string_literal("--server-default-socket needs --headless=server");
         m_browser_options.emacs_socket_path = TRY(EmacsTransport::default_socket_path());
     }
     if (m_browser_options.emacs_socket_path.has_value())
         TRY(EmacsTransport::validate_socket_path(*m_browser_options.emacs_socket_path));
-    if (emacs_background && headless_mode != HeadlessMode::Emacs)
-        return Error::from_string_literal("--emacs-background needs --headless=emacs");
+    if (emacs_background && headless_mode != HeadlessMode::Server)
+        return Error::from_string_literal("--server-background needs --headless=server");
     if (emacs_background && !m_browser_options.emacs_socket_path.has_value())
-        return Error::from_string_literal("--emacs-background needs --emacs-socket or --emacs-default-socket");
+        return Error::from_string_literal("--server-background needs --server-socket or --server-default-socket");
     if (is_background_emacs_server && !emacs_background)
-        return Error::from_string_literal("The pipe to a starting process is only for a server started with --emacs-background");
+        return Error::from_string_literal("The pipe to a starting process is only for a server started with --server-background");
 #endif
     if (emacs_log_path.has_value())
         m_browser_options.emacs_log_path = *emacs_log_path;
     if (emacs_maximum_views.has_value()) {
 #if !defined(AK_OS_WINDOWS)
         if (*emacs_maximum_views < 1 || *emacs_maximum_views > EmacsServer::maximum_maximum_views)
-            return Error::from_string_literal("--emacs-max-views must be from 1 to 64");
+            return Error::from_string_literal("--server-max-views must be from 1 to 64");
 #endif
         m_browser_options.emacs_maximum_views = *emacs_maximum_views;
     }
@@ -837,7 +837,7 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
 #if !defined(AK_OS_WINDOWS)
     if (headless_mode == HeadlessMode::Terminal)
         TRY(TerminalWebView::take_over_terminal());
-    if (headless_mode == HeadlessMode::Emacs) {
+    if (headless_mode == HeadlessMode::Server) {
         // The server that runs in the background is started from here, and this process only waits for it.
         if (emacs_background && !is_background_emacs_server) {
             m_background_start_exit_status = TRY(EmacsTransport::start_in_background(arguments.strings));
@@ -1651,6 +1651,10 @@ ErrorOr<void> Application::create_profile([[maybe_unused]] Optional<StringView> 
     profile_roots.data = LexicalPath { profile_roots.data }.parent().string();
     profile_roots.cache = LexicalPath { profile_roots.cache }.parent().string();
 #endif
+
+    // The server keeps its profiles apart from those of the Ladybird app, which can be of another version.
+    if (m_browser_options.headless_mode == HeadlessMode::Server)
+        profile_roots.directory = "zweipunkt"sv;
 
     m_instance_data_directory = LexicalPath::join(profile_roots.data, "Ladybird"sv).string();
 
@@ -3819,10 +3823,10 @@ ErrorOr<int> Application::execute()
 
 #if !defined(AK_OS_WINDOWS)
         // The Emacs client creates the view, so the server also runs without a URL.
-        if (*m_browser_options.headless_mode == HeadlessMode::Emacs) {
+        if (*m_browser_options.headless_mode == HeadlessMode::Server) {
             auto emacs_server = EmacsServer::create(move(theme), m_browser_options);
             if (emacs_server.is_error()) {
-                EmacsTransport::notify_starter(ByteString::formatted("Unable to start the Emacs server: {}", emacs_server.error()));
+                EmacsTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", emacs_server.error()));
                 return emacs_server.release_error();
             }
             EmacsTransport::notify_starter({});
@@ -3853,7 +3857,7 @@ ErrorOr<int> Application::execute()
             case HeadlessMode::Terminal:
                 load_page_and_exit_on_close(*m_event_loop, *view, m_browser_options.urls.first());
                 break;
-            case HeadlessMode::Emacs:
+            case HeadlessMode::Server:
             case HeadlessMode::Test:
                 VERIFY_NOT_REACHED();
             }
@@ -4018,7 +4022,7 @@ ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString co
 {
 #if !defined(AK_OS_WINDOWS)
     // The Emacs client is told about a download, not asked where to save it.
-    if (browser_options().headless_mode == HeadlessMode::Emacs) {
+    if (browser_options().headless_mode == HeadlessMode::Server) {
         auto name = Web::sanitize_suggested_download_filename(file);
         auto directory = EmacsServer::download_directory(name.bytes_as_string_view(), view);
         if (!directory.has_value())

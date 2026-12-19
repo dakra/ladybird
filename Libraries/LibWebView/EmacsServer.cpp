@@ -6,7 +6,6 @@
 
 #include <AK/JsonArray.h>
 #include <AK/StringBuilder.h>
-#include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/StandardPaths.h>
 #include <LibDatabase/Database.h>
@@ -17,6 +16,7 @@
 #include <LibWebView/EmacsWebView.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/URL.h>
+#include <LibWebView/ZweipunktVersion.h>
 
 #include <signal.h>
 #include <string.h>
@@ -65,11 +65,11 @@ static NonnullOwnPtr<HistoryStore> create_history_store(BrowserOptions const& op
         return TRY(HistoryStore::create(database));
     }();
     if (store.is_error())
-        dbgln("Emacs: unable to open the History database: {}", store.error());
+        dbgln("zweipunkt: unable to open the History database: {}", store.error());
     else if (store.value())
         return store.release_value().release_nonnull();
     else
-        dbgln("Emacs: the History database is from a newer Ladybird; the history is kept in memory");
+        dbgln("zweipunkt: the History database is from a newer Ladybird; the history is kept in memory");
     return HistoryStore::create();
 }
 
@@ -140,7 +140,7 @@ EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTranspo
     };
 
     m_transport->on_client_disconnected = [this] {
-        dbgln("Emacs: client disconnected");
+        dbgln("zweipunkt: client disconnected");
         client_went_away();
         // Nothing can connect to the standard streams again.
         if (m_transport->kind() == EmacsTransport::Kind::Stdio)
@@ -216,7 +216,7 @@ Optional<ByteString> EmacsServer::download_directory(StringView name, ViewImplem
     if (directory == "~"sv || directory.starts_with("~/"sv))
         directory = ByteString::formatted("{}{}", Core::StandardPaths::home_directory(), directory.substring_view(1));
     if (!directory.starts_with('/') || !FileSystem::is_directory(directory)) {
-        dbgln("Emacs: no directory {} for the download of '{}'", directory, name);
+        dbgln("zweipunkt: no directory {} for the download of '{}'", directory, name);
         auto text = ByteString::formatted("download failed: {}: no directory {}", name, directory);
         server.send_error(view ? Optional<u32> { view->id() } : Optional<u32> {}, text);
         if (view)
@@ -488,7 +488,7 @@ bool EmacsServer::send(JsonObject const& message)
             record = encoded(has_state);
         }
         if (record.is_error()) {
-            dbgln("Emacs: dropping a '{}' message to a control connection that does not fit a record", message.get_string("type"sv).value_or({}));
+            dbgln("zweipunkt: dropping a '{}' message to a control connection that does not fit a record", message.get_string("type"sv).value_or({}));
             return false;
         }
         m_transport->send_record_to_control_connection(*connection, record.release_value());
@@ -499,7 +499,7 @@ bool EmacsServer::send(JsonObject const& message)
 
     auto record = EmacsProtocol::encode_control_record(message);
     if (record.is_error()) {
-        dbgln("Emacs: dropping a '{}' message that does not fit a record", message.get_string("type"sv).value_or({}));
+        dbgln("zweipunkt: dropping a '{}' message that does not fit a record", message.get_string("type"sv).value_or({}));
         return false;
     }
     send_record(record.release_value());
@@ -750,7 +750,7 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
     request.set(control_connection_key, connection);
     if (type == "control_hello"sv) {
         auto name = message.get_string("client"sv).value_or({});
-        dbgln("Emacs: control connection of '{}'", name);
+        dbgln("zweipunkt: control connection of '{}'", name);
         // NB: A connection is what its first control_hello said.
         m_control_clients.set(connection, { move(name), message.get_string("views"sv).value_or({}) == "own"sv }, AK::HashSetExistingEntryBehavior::Keep);
         auto answer = welcome();
@@ -795,7 +795,7 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
             send_error({}, "shut_down is not for a connection that has its own views only"sv, move(request));
             return;
         }
-        dbgln("Emacs: a control connection shuts the server down");
+        dbgln("zweipunkt: a control connection shuts the server down");
         JsonObject done;
         done.set("type"sv, "done"sv);
         done.set("request"sv, move(request));
@@ -878,7 +878,7 @@ void EmacsServer::handle_hello(JsonObject const& message)
     if (auto directory = message.get_string("download_directory"sv); directory.has_value())
         m_download_directory = directory->to_byte_string();
 
-    dbgln("Emacs: client '{}' connected over {}", message.get_string("client"sv).value_or({}), m_transport->kind() == EmacsTransport::Kind::Stdio ? "stdio"sv : "a socket"sv);
+    dbgln("zweipunkt: client '{}' connected over {}", message.get_string("client"sv).value_or({}), m_transport->kind() == EmacsTransport::Kind::Stdio ? "stdio"sv : "a socket"sv);
 
     auto answer = welcome();
     answer.set("encoding"sv, m_client.accepts_zstd ? "zstd"sv : "raw"sv);
@@ -916,7 +916,7 @@ JsonObject EmacsServer::welcome() const
     JsonObject welcome;
     welcome.set("type"sv, "welcome"sv);
     welcome.set("protocol"sv, EmacsProtocol::protocol_version);
-    welcome.set("server"sv, BROWSER_PRODUCT_NAME " " BROWSER_VERSION ""sv);
+    welcome.set("server"sv, zweipunkt_version_string());
     welcome.set("log"sv, EmacsProtocol::wire_text(EmacsTransport::log_path()));
     welcome.set("host"sv, move(host));
     JsonArray features;

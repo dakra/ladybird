@@ -61,7 +61,7 @@ public:
     // NB: A paused one is waited for by nobody, as only the client's user lets it go on.
     Optional<String> download_under_way(ReadonlySpan<u64> downloads) const;
 
-    // The pages the views visit, in the History database of the profile, which the Ladybird app of the profile shares.
+    // The pages the views visit, in the History database of the profile.
     HistoryStore& history_store() { return *m_history_store; }
     // Forgets the pages visited since then, when the server runs.
     static void remove_history_since(UnixDateTime);

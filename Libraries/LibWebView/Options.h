@@ -24,7 +24,7 @@ enum class HeadlessMode {
     Text,
     Manual,
     Terminal,
-    Emacs,
+    Server,
     Test,
 };
 

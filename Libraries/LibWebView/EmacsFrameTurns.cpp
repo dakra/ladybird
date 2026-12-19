@@ -19,7 +19,7 @@ bool EmacsFrameTurns::wait(ViewId view)
 bool EmacsFrameTurns::begin_turn(ViewId view, size_t unread_bytes)
 {
     if (m_view_with_turn.has_value()) {
-        dbgln("Emacs: the turn of view {} was not ended", *m_view_with_turn);
+        dbgln("zweipunkt: the turn of view {} was not ended", *m_view_with_turn);
         end_turn(*m_view_with_turn, false);
     }
 

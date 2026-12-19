@@ -15,9 +15,9 @@
 
 namespace WebView {
 
-static ByteString profile_path(StringView root, StringView identifier)
+static ByteString profile_path(StringView root, StringView directory, StringView identifier)
 {
-    return LexicalPath::join(root, "Ladybird"sv, "Profiles"sv, identifier).string();
+    return LexicalPath::join(root, directory, "Profiles"sv, identifier).string();
 }
 
 static ErrorOr<void> create_profile_directories(ProfilePaths const& paths)
@@ -146,11 +146,11 @@ ErrorOr<Profile> Profile::create(ProfileSelection const& selection, ProfileRoots
     auto identifier = selection.name.value_or(DEFAULT_PROFILE_NAME);
 
     ProfilePaths paths {
-        .config = profile_path(roots.config, identifier),
-        .data = profile_path(roots.data, identifier),
-        .cache = profile_path(roots.cache, identifier),
-        .runtime = profile_path(roots.runtime, identifier),
-        .identity = profile_path(roots.data, identifier),
+        .config = profile_path(roots.config, roots.directory, identifier),
+        .data = profile_path(roots.data, roots.directory, identifier),
+        .cache = profile_path(roots.cache, roots.directory, identifier),
+        .runtime = profile_path(roots.runtime, roots.directory, identifier),
+        .identity = profile_path(roots.data, roots.directory, identifier),
     };
 
     TRY(create_profile_directories(paths));

@@ -145,7 +145,7 @@ static ByteString default_socket_directory()
 {
     if (auto directory = runtime_directory(); directory.has_value())
         return directory.release_value();
-    return ByteString::formatted("{}/ladybird-emacs-{}", temporary_directory(), getuid());
+    return ByteString::formatted("{}/zweipunkt-{}", temporary_directory(), getuid());
 }
 
 // Says on stderr, and to the process that waits for a server started in the background, what failed and why.
@@ -153,14 +153,14 @@ static Error report_error(StringView context, Error error)
 {
     auto message = ByteString::formatted("{}: {}", context, error);
     warnln("{}", message);
-    EmacsTransport::notify_starter(ByteString::formatted("Unable to start the Emacs server: {}", message));
+    EmacsTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", message));
     return error;
 }
 
 // NB: Anyone can put a file or a link at a name in /tmp, so the log there has a name nobody can tell beforehand.
 static ErrorOr<int> open_temporary_log()
 {
-    auto pattern = ByteString::formatted("/tmp/ladybird-emacs-{}-XXXXXX.log", getpid());
+    auto pattern = ByteString::formatted("/tmp/zweipunkt-{}-XXXXXX.log", getpid());
     Vector<char> name;
     name.append(pattern.characters(), pattern.length() + 1);
     auto fd = ::mkstemps(name.data(), 4);
@@ -185,7 +185,7 @@ static ErrorOr<int> open_default_log()
     if (!directory.has_value())
         return open_temporary_log();
 
-    auto path = ByteString::formatted("{}/ladybird-emacs-{}.log", *directory, getpid());
+    auto path = ByteString::formatted("{}/zweipunkt-{}.log", *directory, getpid());
     (void)::unlink(path.characters());
     auto fd = Core::System::open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd.is_error())
@@ -227,7 +227,7 @@ ErrorOr<void> EmacsTransport::take_over_stdio(Kind kind, Optional<ByteString> co
         TRY(Core::System::fcntl(s_stream_in_fd, F_SETFD, FD_CLOEXEC));
         TRY(Core::System::fcntl(s_stream_out_fd, F_SETFD, FD_CLOEXEC));
     } else {
-        auto message = ByteString::formatted("Ladybird logs to {}\n", *s_log_path);
+        auto message = ByteString::formatted("zweipunkt logs to {}\n", *s_log_path);
         (void)Core::System::write(STDERR_FILENO, message.bytes());
         tell_starter(ByteString::formatted("log {}", *s_log_path));
     }
@@ -253,9 +253,9 @@ static ErrorOr<void> make_private_directory(ByteString const& path, StringView p
 {
     auto parent = TRY(Core::System::stat(parent_path));
     if (parent.st_uid != 0 && parent.st_uid != getuid())
-        return Error::from_string_literal("The directory of the default Emacs socket is in a directory of another user");
+        return Error::from_string_literal("The directory of the default socket is in a directory of another user");
     if ((parent.st_mode & (S_IWGRP | S_IWOTH)) != 0 && (parent.st_mode & S_ISVTX) == 0)
-        return Error::from_string_literal("The directory of the default Emacs socket is in a directory that others can write to");
+        return Error::from_string_literal("The directory of the default socket is in a directory that others can write to");
 
     // NB: The mode given to mkdir() is limited by the umask.
     if (auto made = Core::System::mkdir(path, 0700); !made.is_error())
@@ -265,27 +265,27 @@ static ErrorOr<void> make_private_directory(ByteString const& path, StringView p
 
     auto directory = TRY(Core::System::lstat(path));
     if (S_ISLNK(directory.st_mode))
-        return Error::from_string_literal("The directory of the default Emacs socket is a symbolic link");
+        return Error::from_string_literal("The directory of the default socket is a symbolic link");
     if (!S_ISDIR(directory.st_mode))
-        return Error::from_string_literal("The directory of the default Emacs socket exists and is not a directory");
+        return Error::from_string_literal("The directory of the default socket exists and is not a directory");
     if (directory.st_uid != getuid())
-        return Error::from_string_literal("The directory of the default Emacs socket belongs to another user");
+        return Error::from_string_literal("The directory of the default socket belongs to another user");
     if ((directory.st_mode & 077) != 0)
-        return Error::from_string_literal("The directory of the default Emacs socket grants permissions to its group or others");
+        return Error::from_string_literal("The directory of the default socket grants permissions to its group or others");
     return {};
 }
 
 ErrorOr<ByteString> EmacsTransport::default_socket_path()
 {
     auto directory = default_socket_directory();
-    auto socket_path = ByteString::formatted("{}/ladybird-emacs.sock", directory);
+    auto socket_path = ByteString::formatted("{}/zweipunkt.sock", directory);
     if (auto valid = validate_socket_path(socket_path); valid.is_error())
-        return report_error(ByteString::formatted("Unable to use {} as the default Emacs socket", socket_path), valid.release_error());
+        return report_error(ByteString::formatted("Unable to use {} as the default socket", socket_path), valid.release_error());
 
     if (!runtime_directory().has_value()) {
         auto temporary = temporary_directory();
         if (auto result = make_private_directory(directory, temporary.is_empty() ? "/"sv : temporary.view()); result.is_error())
-            return report_error(ByteString::formatted("Unable to use {} for the default Emacs socket", directory), result.release_error());
+            return report_error(ByteString::formatted("Unable to use {} for the default socket", directory), result.release_error());
     }
     *s_default_socket_directory = move(directory);
     return socket_path;
@@ -294,9 +294,9 @@ ErrorOr<ByteString> EmacsTransport::default_socket_path()
 ErrorOr<void> EmacsTransport::validate_socket_path(StringView socket_path)
 {
     if (socket_path.is_empty())
-        return Error::from_string_literal("The Emacs socket path is empty");
+        return Error::from_string_literal("The socket path is empty");
     if (socket_path.length() >= sizeof(sockaddr_un::sun_path))
-        return Error::from_string_literal("The Emacs socket path is longer than a Unix socket address can hold");
+        return Error::from_string_literal("The socket path is longer than a Unix socket address can hold");
     return {};
 }
 
@@ -376,7 +376,7 @@ ErrorOr<int> EmacsTransport::start_in_background(ReadonlySpan<StringView> argume
             server_log_path = message.substring_view(4);
         } else if (message == "ready"sv) {
             if (server_log_path.has_value())
-                warnln("Ladybird logs to {}", *server_log_path);
+                warnln("zweipunkt logs to {}", *server_log_path);
             return 0;
         } else if (message.starts_with("error "sv)) {
             warnln("{}", message.substring_view(6));
@@ -387,11 +387,11 @@ ErrorOr<int> EmacsTransport::start_in_background(ReadonlySpan<StringView> argume
     auto log_note = server_log_path.has_value() ? ByteString::formatted(", see {}", *server_log_path) : ByteString {};
     if (timed_out) {
         (void)Core::System::kill(server.pid(), SIGTERM);
-        warnln("The Emacs server did not start within {} s and was stopped{}", background_start_timeout.to_seconds(), log_note);
+        warnln("The server did not start within {} s and was stopped{}", background_start_timeout.to_seconds(), log_note);
         return 1;
     }
     auto status = TRY(server.wait_for_termination());
-    warnln("The Emacs server ended with status {} before it accepted connections{}", status, log_note);
+    warnln("The server ended with status {} before it accepted connections{}", status, log_note);
     return 1;
 }
 
@@ -403,7 +403,7 @@ ErrorOr<bool> EmacsTransport::take_starter_fd()
     auto fd = value->to_number<int>();
     TRY(Core::Environment::unset(starter_fd_variable));
     if (!fd.has_value() || *fd <= STDERR_FILENO)
-        return Error::from_string_literal("The pipe to the process that starts the Emacs server is not a valid descriptor");
+        return Error::from_string_literal("The pipe to the process that starts the server is not a valid descriptor");
 
     TRY(Core::System::fcntl(*fd, F_SETFD, FD_CLOEXEC));
 #if defined(F_SETNOSIGPIPE)
@@ -442,7 +442,7 @@ static ErrorOr<int> lock_socket_path(ByteString const& lock_path)
             if (flock_errno != EWOULDBLOCK && flock_errno != EINTR)
                 return Error::from_syscall("flock"sv, flock_errno);
             if (MonotonicTime::now() >= deadline)
-                return Error::from_string_literal("Another server is still starting on the Emacs socket path");
+                return Error::from_string_literal("Another server is still starting on the socket path");
             TRY(Core::System::sleep_ms(20));
             continue;
         }
@@ -461,7 +461,7 @@ ErrorOr<NonnullOwnPtr<EmacsTransport>> EmacsTransport::create(Kind kind)
 
     if (kind == Kind::Socket) {
         if (s_listen_fd < 0)
-            return Error::from_string_literal("The socket must be listened on before the Emacs transport is created");
+            return Error::from_string_literal("The socket must be listened on before the transport is created");
         transport->m_listen_fd = exchange(s_listen_fd, -1);
         transport->m_socket_path = move(*s_socket_path);
         transport->m_socket_device = s_socket_device;
@@ -474,7 +474,7 @@ ErrorOr<NonnullOwnPtr<EmacsTransport>> EmacsTransport::create(Kind kind)
     }
 
     if (s_stream_in_fd < 0 || s_stream_out_fd < 0)
-        return Error::from_string_literal("The standard streams must be taken over before the Emacs transport is created");
+        return Error::from_string_literal("The standard streams must be taken over before the transport is created");
     TRY(transport->add_connection(s_stream_in_fd, s_stream_out_fd));
     s_stream_in_fd = -1;
     s_stream_out_fd = -1;
@@ -530,14 +530,14 @@ ErrorOr<void> EmacsTransport::listen(ByteString const& socket_path)
     // Only a socket that no server answers on makes way for this one.
     if (auto existing = Core::System::lstat(socket_path); !existing.is_error()) {
         if (!S_ISSOCK(existing.value().st_mode))
-            return Error::from_string_literal("The Emacs socket path exists and is not a socket");
+            return Error::from_string_literal("The socket path exists and is not a socket");
 
         auto probe_fd = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM, 0)).release();
         auto connected = ::connect(probe_fd, reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0;
         auto connect_errno = errno;
         ::close(probe_fd);
         if (connected)
-            return Error::from_string_literal("Another server already listens on the Emacs socket path");
+            return Error::from_string_literal("Another server already listens on the socket path");
         if (connect_errno != ECONNREFUSED)
             return Error::from_syscall("connect"sv, connect_errno);
         TRY(Core::System::unlink(socket_path));
@@ -661,7 +661,7 @@ ErrorOr<void> EmacsTransport::take_activated_socket()
     TRY(Core::Environment::unset("LISTEN_FDNAMES"sv));
     TRY(Core::Environment::unset("LISTEN_PIDFDID"sv));
 
-    auto context = "Unable to take the socket handed to the Emacs server"sv;
+    auto context = "Unable to take the socket handed to the server"sv;
     ErrorOr<int> fd_or_error = Error::from_string_literal("Neither LISTEN_PID nor LISTEN_FDS is set");
     if (listen_pid.has_value() || listen_fds.has_value())
         fd_or_error = take_systemd_socket(listen_pid.value_or({}), listen_fds.value_or({}));
@@ -861,7 +861,7 @@ void EmacsTransport::finish_writing(Connection& connection)
 
 void EmacsTransport::reject_connection(u64 id, StringView reason)
 {
-    dbgln("Emacs: rejecting a connection: {}", reason);
+    dbgln("zweipunkt: rejecting a connection: {}", reason);
     JsonObject reject;
     reject.set("type"sv, "reject"sv);
     reject.set("reason"sv, reason);
@@ -915,7 +915,7 @@ void EmacsTransport::handle_first_message(u64 id, JsonObject const& message)
 
     auto connection = m_pending.take(*pending_index(id));
     if (m_client) {
-        dbgln("Emacs: a new client replaces the connected one");
+        dbgln("zweipunkt: a new client replaces the connected one");
         JsonObject replaced;
         replaced.set("type"sv, "replaced"sv);
         retire(m_client.release_nonnull(), replaced);
@@ -967,7 +967,7 @@ void EmacsTransport::connection_readable(u64 id)
 
         auto message = JsonValue::from_string(StringView { record->payload.bytes() });
         if (message.is_error() || !message.value().is_object()) {
-            dbgln("Emacs: ignoring a control record that is not a JSON object");
+            dbgln("zweipunkt: ignoring a control record that is not a JSON object");
             continue;
         }
 
@@ -1033,7 +1033,7 @@ void EmacsTransport::send_record_to(u64 id, ByteBuffer&& record)
     // NB: What the client was sent meanwhile, from on_wrote, can have cost the connection already.
     auto const* connection = find_connection(id);
     if (connection && connection->outbox_size > maximum_queued_bytes) {
-        dbgln("Emacs: a connection does not read its stream, disconnecting it");
+        dbgln("zweipunkt: a connection does not read its stream, disconnecting it");
         connection_lost(id);
     }
 }

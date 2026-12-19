@@ -122,6 +122,20 @@ TEST_CASE(named_and_default_layouts)
     remove_test_root();
 }
 
+TEST_CASE(layout_in_a_directory_of_its_own)
+{
+    remove_test_root();
+    auto profile_roots = roots();
+    profile_roots.directory = "zweipunkt"sv;
+
+    auto profile = MUST(WebView::Profile::create({ .name = "work" }, profile_roots));
+    EXPECT_EQ(profile.paths().config, LexicalPath::join(profile_roots.config, "zweipunkt/Profiles/work"sv).string());
+    EXPECT_EQ(profile.paths().data, LexicalPath::join(profile_roots.data, "zweipunkt/Profiles/work"sv).string());
+    EXPECT_EQ(profile.paths().cache, LexicalPath::join(profile_roots.cache, "zweipunkt/Profiles/work"sv).string());
+    EXPECT_EQ(profile.paths().runtime, LexicalPath::join(profile_roots.runtime, "zweipunkt/Profiles/work"sv).string());
+    remove_test_root();
+}
+
 TEST_CASE(custom_layout)
 {
     remove_test_root();
