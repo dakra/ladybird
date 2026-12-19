@@ -5,18 +5,18 @@
  */
 
 #include <AK/Format.h>
-#include <LibWebView/EmacsFrameTurns.h>
+#include <LibWebView/ZweipunktFrameTurns.h>
 
 namespace WebView {
 
-bool EmacsFrameTurns::wait(ViewId view)
+bool ZweipunktFrameTurns::wait(ViewId view)
 {
     if (!m_waiting_views.contains_slow(view))
         m_waiting_views.append(view);
     return false;
 }
 
-bool EmacsFrameTurns::begin_turn(ViewId view, size_t unread_bytes)
+bool ZweipunktFrameTurns::begin_turn(ViewId view, size_t unread_bytes)
 {
     if (m_view_with_turn.has_value()) {
         dbgln("zweipunkt: the turn of view {} was not ended", *m_view_with_turn);
@@ -36,7 +36,7 @@ bool EmacsFrameTurns::begin_turn(ViewId view, size_t unread_bytes)
     return true;
 }
 
-void EmacsFrameTurns::end_turn(ViewId view, bool between_bands)
+void ZweipunktFrameTurns::end_turn(ViewId view, bool between_bands)
 {
     if (m_view_with_turn == view)
         m_view_with_turn.clear();
@@ -49,7 +49,7 @@ void EmacsFrameTurns::end_turn(ViewId view, bool between_bands)
     hand_on();
 }
 
-void EmacsFrameTurns::stop_waiting(ViewId view)
+void ZweipunktFrameTurns::stop_waiting(ViewId view)
 {
     auto index = m_waiting_views.find_first_index(view);
     if (!index.has_value())
@@ -59,7 +59,7 @@ void EmacsFrameTurns::stop_waiting(ViewId view)
         hand_on();
 }
 
-void EmacsFrameTurns::stop_sending(ViewId view)
+void ZweipunktFrameTurns::stop_sending(ViewId view)
 {
     if (m_view_with_turn == view)
         m_view_with_turn.clear();
@@ -69,20 +69,20 @@ void EmacsFrameTurns::stop_sending(ViewId view)
     hand_on();
 }
 
-void EmacsFrameTurns::connection_wrote(size_t unread_bytes)
+void ZweipunktFrameTurns::connection_wrote(size_t unread_bytes)
 {
     if (unread_bytes < m_budget)
         hand_on();
 }
 
-void EmacsFrameTurns::reset()
+void ZweipunktFrameTurns::reset()
 {
     m_view_sending_bands.clear();
     m_view_with_turn.clear();
     m_waiting_views.clear();
 }
 
-void EmacsFrameTurns::hand_on()
+void ZweipunktFrameTurns::hand_on()
 {
     if (!on_turn)
         return;

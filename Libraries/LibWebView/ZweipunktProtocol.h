@@ -24,9 +24,9 @@
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebView/Export.h>
 
-// The wire format between the Emacs headless mode and its client: length-prefixed records that hold either a JSON
-// control message or a frame of pixels.
-namespace WebView::EmacsProtocol {
+// The wire format between the server and its client: length-prefixed records that hold either a JSON control message
+// or a frame of pixels.
+namespace WebView::ZweipunktProtocol {
 
 constexpr u32 protocol_version = 1;
 

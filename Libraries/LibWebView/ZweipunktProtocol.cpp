@@ -13,9 +13,9 @@
 #include <AK/StringBuilder.h>
 #include <AK/Utf8View.h>
 #include <LibURL/Parser.h>
-#include <LibWebView/EmacsProtocol.h>
+#include <LibWebView/ZweipunktProtocol.h>
 
-namespace WebView::EmacsProtocol {
+namespace WebView::ZweipunktProtocol {
 
 using Web::UIEvents::KeyCode;
 using Web::UIEvents::KeyModifier;

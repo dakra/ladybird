@@ -14,7 +14,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
-#include <LibWebView/EmacsTransport.h>
+#include <LibWebView/ZweipunktTransport.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -153,7 +153,7 @@ static Error report_error(StringView context, Error error)
 {
     auto message = ByteString::formatted("{}: {}", context, error);
     warnln("{}", message);
-    EmacsTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", message));
+    ZweipunktTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", message));
     return error;
 }
 
@@ -171,7 +171,7 @@ static ErrorOr<int> open_temporary_log()
     return fd;
 }
 
-Optional<ByteString> EmacsTransport::private_directory()
+Optional<ByteString> ZweipunktTransport::private_directory()
 {
     if (s_default_socket_directory->has_value())
         return *s_default_socket_directory;
@@ -181,7 +181,7 @@ Optional<ByteString> EmacsTransport::private_directory()
 // The default log is in private_directory() where there is one. Where it cannot be opened there, it is in /tmp.
 static ErrorOr<int> open_default_log()
 {
-    auto directory = EmacsTransport::private_directory();
+    auto directory = ZweipunktTransport::private_directory();
     if (!directory.has_value())
         return open_temporary_log();
 
@@ -194,7 +194,7 @@ static ErrorOr<int> open_default_log()
     return fd.release_value();
 }
 
-ErrorOr<void> EmacsTransport::take_over_stdio(Kind kind, Optional<ByteString> const& socket_path, Optional<ByteString> const& log_path)
+ErrorOr<void> ZweipunktTransport::take_over_stdio(Kind kind, Optional<ByteString> const& socket_path, Optional<ByteString> const& log_path)
 {
     if (kind == Kind::Socket) {
         if (socket_path.has_value())
@@ -242,7 +242,7 @@ ErrorOr<void> EmacsTransport::take_over_stdio(Kind kind, Optional<ByteString> co
     return {};
 }
 
-ByteString const& EmacsTransport::log_path()
+ByteString const& ZweipunktTransport::log_path()
 {
     return *s_log_path;
 }
@@ -275,7 +275,7 @@ static ErrorOr<void> make_private_directory(ByteString const& path, StringView p
     return {};
 }
 
-ErrorOr<ByteString> EmacsTransport::default_socket_path()
+ErrorOr<ByteString> ZweipunktTransport::default_socket_path()
 {
     auto directory = default_socket_directory();
     auto socket_path = ByteString::formatted("{}/zweipunkt.sock", directory);
@@ -291,7 +291,7 @@ ErrorOr<ByteString> EmacsTransport::default_socket_path()
     return socket_path;
 }
 
-ErrorOr<void> EmacsTransport::validate_socket_path(StringView socket_path)
+ErrorOr<void> ZweipunktTransport::validate_socket_path(StringView socket_path)
 {
     if (socket_path.is_empty())
         return Error::from_string_literal("The socket path is empty");
@@ -310,7 +310,7 @@ static ErrorOr<int> move_above_standard_streams(int fd)
     return moved_fd;
 }
 
-ErrorOr<int> EmacsTransport::start_in_background(ReadonlySpan<StringView> arguments)
+ErrorOr<int> ZweipunktTransport::start_in_background(ReadonlySpan<StringView> arguments)
 {
     auto pipe_fds = TRY(Core::System::pipe2(O_CLOEXEC));
     auto read_fd = TRY(move_above_standard_streams(pipe_fds[0].release()));
@@ -395,7 +395,7 @@ ErrorOr<int> EmacsTransport::start_in_background(ReadonlySpan<StringView> argume
     return 1;
 }
 
-ErrorOr<bool> EmacsTransport::take_starter_fd()
+ErrorOr<bool> ZweipunktTransport::take_starter_fd()
 {
     auto value = Core::Environment::get(starter_fd_variable);
     if (!value.has_value())
@@ -413,7 +413,7 @@ ErrorOr<bool> EmacsTransport::take_starter_fd()
     return true;
 }
 
-void EmacsTransport::notify_starter(Optional<ByteString> const& failure)
+void ZweipunktTransport::notify_starter(Optional<ByteString> const& failure)
 {
     if (s_starter_fd < 0)
         return;
@@ -455,9 +455,9 @@ static ErrorOr<int> lock_socket_path(ByteString const& lock_path)
     }
 }
 
-ErrorOr<NonnullOwnPtr<EmacsTransport>> EmacsTransport::create(Kind kind)
+ErrorOr<NonnullOwnPtr<ZweipunktTransport>> ZweipunktTransport::create(Kind kind)
 {
-    auto transport = adopt_own(*new EmacsTransport(kind));
+    auto transport = adopt_own(*new ZweipunktTransport(kind));
 
     if (kind == Kind::Socket) {
         if (s_listen_fd < 0)
@@ -481,22 +481,22 @@ ErrorOr<NonnullOwnPtr<EmacsTransport>> EmacsTransport::create(Kind kind)
     return transport;
 }
 
-EmacsTransport::EmacsTransport(Kind kind)
+ZweipunktTransport::ZweipunktTransport(Kind kind)
     : m_kind(kind)
 {
 }
 
-EmacsTransport::~EmacsTransport()
+ZweipunktTransport::~ZweipunktTransport()
 {
     shutdown();
 }
 
-EmacsTransport::Connection::~Connection()
+ZweipunktTransport::Connection::~Connection()
 {
     close();
 }
 
-void EmacsTransport::Connection::close()
+void ZweipunktTransport::Connection::close()
 {
     if (read_notifier)
         read_notifier->set_enabled(false);
@@ -513,7 +513,7 @@ void EmacsTransport::Connection::close()
     out_fd = -1;
 }
 
-ErrorOr<void> EmacsTransport::listen(ByteString const& socket_path)
+ErrorOr<void> ZweipunktTransport::listen(ByteString const& socket_path)
 {
     TRY(validate_socket_path(socket_path));
     sockaddr_un address {};
@@ -651,7 +651,7 @@ static ErrorOr<void> check_activated_socket(int fd)
     return {};
 }
 
-ErrorOr<void> EmacsTransport::take_activated_socket()
+ErrorOr<void> ZweipunktTransport::take_activated_socket()
 {
     // NB: The values point into the environment, which unsetting the variables changes.
     auto listen_pid = Core::Environment::get("LISTEN_PID"sv).map([](auto value) { return ByteString { value }; });
@@ -691,7 +691,7 @@ ErrorOr<void> EmacsTransport::take_activated_socket()
     return {};
 }
 
-void EmacsTransport::accept_connections()
+void ZweipunktTransport::accept_connections()
 {
     for (;;) {
         auto fd = ::accept(m_listen_fd, nullptr, nullptr);
@@ -705,7 +705,7 @@ void EmacsTransport::accept_connections()
     }
 }
 
-ErrorOr<void> EmacsTransport::add_connection(int in_fd, int out_fd)
+ErrorOr<void> ZweipunktTransport::add_connection(int in_fd, int out_fd)
 {
     TRY(set_nonblocking_and_close_on_exec(in_fd));
     if (out_fd != in_fd)
@@ -738,7 +738,7 @@ ErrorOr<void> EmacsTransport::add_connection(int in_fd, int out_fd)
     return {};
 }
 
-EmacsTransport::Connection* EmacsTransport::find_connection(u64 id)
+ZweipunktTransport::Connection* ZweipunktTransport::find_connection(u64 id)
 {
     if (m_client && m_client->id == id)
         return m_client.ptr();
@@ -751,29 +751,29 @@ EmacsTransport::Connection* EmacsTransport::find_connection(u64 id)
     return nullptr;
 }
 
-Optional<size_t> EmacsTransport::pending_index(u64 id) const
+Optional<size_t> ZweipunktTransport::pending_index(u64 id) const
 {
     return m_pending.find_first_index_if([&](auto const& connection) { return connection->id == id; });
 }
 
-Optional<size_t> EmacsTransport::retiring_index(u64 id) const
+Optional<size_t> ZweipunktTransport::retiring_index(u64 id) const
 {
     return m_retiring.find_first_index_if([&](auto const& connection) { return connection->id == id; });
 }
 
-Optional<size_t> EmacsTransport::control_connection_index(u64 id) const
+Optional<size_t> ZweipunktTransport::control_connection_index(u64 id) const
 {
     return m_control_connections.find_first_index_if([&](auto const& connection) { return connection->id == id; });
 }
 
 // The connection is closed at once. What is left of it goes later, as this may run in one of its own callbacks.
-void EmacsTransport::discard(NonnullOwnPtr<Connection> connection)
+void ZweipunktTransport::discard(NonnullOwnPtr<Connection> connection)
 {
     connection->close();
     Core::deferred_invoke([connection = move(connection)] { });
 }
 
-void EmacsTransport::notify_client_disconnected()
+void ZweipunktTransport::notify_client_disconnected()
 {
     Core::deferred_invoke([weak_this = make_weak_ptr()] {
         // NB: A connection that became the client meanwhile has been announced as such.
@@ -784,7 +784,7 @@ void EmacsTransport::notify_client_disconnected()
     });
 }
 
-void EmacsTransport::notify_control_connection_closed(u64 id)
+void ZweipunktTransport::notify_control_connection_closed(u64 id)
 {
     Core::deferred_invoke([weak_this = make_weak_ptr(), id] {
         if (weak_this && weak_this->on_control_connection_closed)
@@ -792,7 +792,7 @@ void EmacsTransport::notify_control_connection_closed(u64 id)
     });
 }
 
-void EmacsTransport::connection_lost(u64 id)
+void ZweipunktTransport::connection_lost(u64 id)
 {
     if (m_client && m_client->id == id) {
         discard(m_client.release_nonnull());
@@ -818,7 +818,7 @@ void EmacsTransport::connection_lost(u64 id)
         discard(m_retiring.take(*index));
 }
 
-void EmacsTransport::retire(NonnullOwnPtr<Connection> connection, JsonObject const& last_message)
+void ZweipunktTransport::retire(NonnullOwnPtr<Connection> connection, JsonObject const& last_message)
 {
     // A record that has been written in part is finished, so that the stream stays a stream of records.
     Optional<ByteBuffer> record_in_progress;
@@ -832,7 +832,7 @@ void EmacsTransport::retire(NonnullOwnPtr<Connection> connection, JsonObject con
     }
 
     auto result = WriteResult::Failed;
-    if (auto record = EmacsProtocol::encode_control_record(last_message); !record.is_error())
+    if (auto record = ZweipunktProtocol::encode_control_record(last_message); !record.is_error())
         result = enqueue(*connection, record.release_value());
     if (result == WriteResult::Failed) {
         discard(move(connection));
@@ -852,14 +852,14 @@ void EmacsTransport::retire(NonnullOwnPtr<Connection> connection, JsonObject con
 
 // The peer of a socket reads the end of the stream after its last message, while what it still writes goes somewhere
 // until it closes the socket or its time is up.
-void EmacsTransport::finish_writing(Connection& connection)
+void ZweipunktTransport::finish_writing(Connection& connection)
 {
     connection.write_notifier->set_enabled(false);
     if (connection.is_socket)
         ::shutdown(connection.out_fd, SHUT_WR);
 }
 
-void EmacsTransport::reject_connection(u64 id, StringView reason)
+void ZweipunktTransport::reject_connection(u64 id, StringView reason)
 {
     dbgln("zweipunkt: rejecting a connection: {}", reason);
     JsonObject reject;
@@ -886,7 +886,7 @@ void EmacsTransport::reject_connection(u64 id, StringView reason)
         notify_client_disconnected();
 }
 
-void EmacsTransport::handle_first_message(u64 id, JsonObject const& message)
+void ZweipunktTransport::handle_first_message(u64 id, JsonObject const& message)
 {
     auto type = message.get_string("type"sv);
     // NB: Nothing connects to the standard streams but the client.
@@ -928,7 +928,7 @@ void EmacsTransport::handle_first_message(u64 id, JsonObject const& message)
         on_control(message);
 }
 
-void EmacsTransport::connection_readable(u64 id)
+void ZweipunktTransport::connection_readable(u64 id)
 {
     auto* connection = find_connection(id);
     if (!connection)
@@ -962,7 +962,7 @@ void EmacsTransport::connection_readable(u64 id)
         auto record = connection->reader.next();
         if (!record.has_value())
             break;
-        if (record->kind != EmacsProtocol::RecordKind::Control)
+        if (record->kind != ZweipunktProtocol::RecordKind::Control)
             continue;
 
         auto message = JsonValue::from_string(StringView { record->payload.bytes() });
@@ -983,7 +983,7 @@ void EmacsTransport::connection_readable(u64 id)
         reject_connection(id, "framing error"sv);
 }
 
-void EmacsTransport::connection_writable(u64 id)
+void ZweipunktTransport::connection_writable(u64 id)
 {
     auto* connection = find_connection(id);
     if (!connection)
@@ -1006,25 +1006,25 @@ void EmacsTransport::connection_writable(u64 id)
     }
 }
 
-ErrorOr<void> EmacsTransport::send_control(JsonObject const& message)
+ErrorOr<void> ZweipunktTransport::send_control(JsonObject const& message)
 {
-    send_record(TRY(EmacsProtocol::encode_control_record(message)));
+    send_record(TRY(ZweipunktProtocol::encode_control_record(message)));
     return {};
 }
 
-void EmacsTransport::send_record(ByteBuffer&& record)
+void ZweipunktTransport::send_record(ByteBuffer&& record)
 {
     if (m_client)
         send_record_to(m_client->id, move(record));
 }
 
-void EmacsTransport::send_record_to_control_connection(u64 id, ByteBuffer&& record)
+void ZweipunktTransport::send_record_to_control_connection(u64 id, ByteBuffer&& record)
 {
     if (control_connection_index(id).has_value())
         send_record_to(id, move(record));
 }
 
-void EmacsTransport::send_record_to(u64 id, ByteBuffer&& record)
+void ZweipunktTransport::send_record_to(u64 id, ByteBuffer&& record)
 {
     if (enqueue(*find_connection(id), move(record)) == WriteResult::Failed) {
         connection_lost(id);
@@ -1038,7 +1038,7 @@ void EmacsTransport::send_record_to(u64 id, ByteBuffer&& record)
     }
 }
 
-EmacsTransport::WriteResult EmacsTransport::enqueue(Connection& connection, ByteBuffer&& record)
+ZweipunktTransport::WriteResult ZweipunktTransport::enqueue(Connection& connection, ByteBuffer&& record)
 {
     auto was_empty = connection.outbox.is_empty();
     connection.outbox_size += record.size();
@@ -1046,7 +1046,7 @@ EmacsTransport::WriteResult EmacsTransport::enqueue(Connection& connection, Byte
     return was_empty ? write_queued(connection) : WriteResult::Blocked;
 }
 
-EmacsTransport::WriteResult EmacsTransport::write_queued(Connection& connection)
+ZweipunktTransport::WriteResult ZweipunktTransport::write_queued(Connection& connection)
 {
     auto wrote = false;
     auto result = WriteResult::Drained;
@@ -1080,7 +1080,7 @@ EmacsTransport::WriteResult EmacsTransport::write_queued(Connection& connection)
     return result;
 }
 
-void EmacsTransport::shutdown()
+void ZweipunktTransport::shutdown()
 {
     // NB: This is not called from a connection's own callbacks, so the connections can go at once.
     m_client = nullptr;

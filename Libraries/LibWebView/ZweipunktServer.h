@@ -17,29 +17,29 @@
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibWebCommon/PixelUnits.h>
-#include <LibWebView/EmacsFrameTurns.h>
-#include <LibWebView/EmacsTransport.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/Options.h>
+#include <LibWebView/ZweipunktFrameTurns.h>
+#include <LibWebView/ZweipunktTransport.h>
 
 namespace WebView {
 
-class EmacsWebView;
+class ZweipunktWebView;
 
-// The Emacs headless mode: one client at a time on a transport, and the views it shows. The server keeps running, and
-// the views keep their pages, while no client is connected.
-class WEBVIEW_API EmacsServer final : public FileDownloaderObserver {
+// The server zweipunkt: one client at a time on a transport, and the views it shows. The server keeps running, and the
+// views keep their pages, while no client is connected.
+class WEBVIEW_API ZweipunktServer final : public FileDownloaderObserver {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
     static constexpr size_t default_maximum_views = 16;
     static constexpr size_t maximum_maximum_views = 64;
 
-    static ErrorOr<NonnullOwnPtr<EmacsServer>> create(Core::AnonymousBuffer theme, BrowserOptions const&);
-    virtual ~EmacsServer() override;
+    static ErrorOr<NonnullOwnPtr<ZweipunktServer>> create(Core::AnonymousBuffer theme, BrowserOptions const&);
+    virtual ~ZweipunktServer() override;
 
     // Whether a client has finished its handshake, so that it can be sent messages and frames.
     bool has_ready_client() const { return m_transport->has_client() && m_client.hello_done; }
@@ -66,12 +66,12 @@ public:
     // Forgets the pages visited since then, when the server runs.
     static void remove_history_since(UnixDateTime);
 
-    // The views take turns sending frames on the connection, as EmacsFrameTurns describes. A view that may not send
+    // The views take turns sending frames on the connection, as ZweipunktFrameTurns describes. A view that may not send
     // now is told when to ask again. A turn that was given is ended, whatever the view did with it.
-    bool begin_frame_turn(EmacsWebView&);
-    void end_frame_turn(EmacsWebView&, bool between_bands);
-    void stop_waiting_for_frame_turn(EmacsWebView&);
-    void stop_sending_frames(EmacsWebView&);
+    bool begin_frame_turn(ZweipunktWebView&);
+    void end_frame_turn(ZweipunktWebView&, bool between_bands);
+    void stop_waiting_for_frame_turn(ZweipunktWebView&);
+    void stop_sending_frames(ZweipunktWebView&);
 
     // Whether the connection holds at least the budget of unread bytes. The views are told whenever the client reads.
     bool connection_is_behind() const;
@@ -80,18 +80,18 @@ public:
     u64 end_of_stream() const { return m_transport->end_of_stream(); }
 
     // The viewport area the view can have, with what the other views have.
-    i64 viewport_area_left_for(EmacsWebView const*) const;
+    i64 viewport_area_left_for(ZweipunktWebView const*) const;
 
     // Request ids and screenshot names are the server's, so that those of different views differ.
     u64 next_request_id() { return m_next_request_id++; }
     u64 next_screenshot_number() { return ++m_screenshots_taken; }
 
-    void view_did_close(Badge<EmacsWebView>, u32 view_id);
+    void view_did_close(Badge<ZweipunktWebView>, u32 view_id);
 
     // A view for a window a page of the opener opens, on the traversable the engine made for it, or for a tab, without
     // a traversable. Returns null, making no view, unless the client takes views that pages open, the server has fewer
     // than its maximum of views, and the other views leave room for one of the opener's size.
-    EmacsWebView* open_view(Badge<EmacsWebView>, EmacsWebView& opener, Optional<CanonicalTraversable&>);
+    ZweipunktWebView* open_view(Badge<ZweipunktWebView>, ZweipunktWebView& opener, Optional<CanonicalTraversable&>);
 
 private:
     struct ClientState {
@@ -107,7 +107,7 @@ private:
         bool has_own_views_only { false };
     };
 
-    EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport>, size_t maximum_views, NonnullOwnPtr<HistoryStore>);
+    ZweipunktServer(Core::AnonymousBuffer theme, NonnullOwnPtr<ZweipunktTransport>, size_t maximum_views, NonnullOwnPtr<HistoryStore>);
 
     void handle_control(JsonObject const&);
     void handle_hello(JsonObject const&);
@@ -130,27 +130,27 @@ private:
 
     void handle_request_browsing_history(JsonObject const&);
 
-    EmacsWebView* view_with_id(Optional<u32>);
+    ZweipunktWebView* view_with_id(Optional<u32>);
     // Whether the sender of the request has the view: a control connection that asked for its own views has those of
     // its name.
-    bool reaches(JsonValue const& request, EmacsWebView const&) const;
-    EmacsWebView* view_of(ViewImplementation const*);
-    EmacsWebView& create_view(Web::DevicePixelSize, double device_pixel_ratio, Optional<CanonicalTraversable&> = {});
+    bool reaches(JsonValue const& request, ZweipunktWebView const&) const;
+    ZweipunktWebView* view_of(ViewImplementation const*);
+    ZweipunktWebView& create_view(Web::DevicePixelSize, double device_pixel_ratio, Optional<CanonicalTraversable&> = {});
     void remove_view(u32 view_id);
     void connection_wrote();
     void client_went_away();
     void shut_down();
 
     Core::AnonymousBuffer m_theme;
-    NonnullOwnPtr<EmacsTransport> m_transport;
+    NonnullOwnPtr<ZweipunktTransport> m_transport;
     // NB: The views record their visits here until they are destroyed.
     NonnullOwnPtr<HistoryStore> m_history_store;
     size_t m_maximum_views { default_maximum_views };
-    Vector<NonnullOwnPtr<EmacsWebView>> m_views;
+    Vector<NonnullOwnPtr<ZweipunktWebView>> m_views;
     // The views their pages closed, which go once the callbacks they are closed from have returned.
-    Vector<NonnullOwnPtr<EmacsWebView>> m_closing_views;
+    Vector<NonnullOwnPtr<ZweipunktWebView>> m_closing_views;
     u32 m_next_view_id { 1 };
-    EmacsFrameTurns m_frame_turns;
+    ZweipunktFrameTurns m_frame_turns;
     u64 m_next_request_id { 1 };
     u64 m_screenshots_taken { 0 };
     ClientState m_client;

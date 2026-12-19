@@ -5,7 +5,7 @@
  */
 
 #include <LibGfx/Bitmap.h>
-#include <LibWebView/EmacsFrameEncoder.h>
+#include <LibWebView/ZweipunktFrameEncoder.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,7 +19,7 @@ static constexpr int zstd_compression_level = 1;
 
 static u64 s_next_segment_generation = 1;
 
-ErrorOr<NonnullOwnPtr<EmacsSharedFrameBuffer>> EmacsSharedFrameBuffer::create(size_t frame_size_in_bytes)
+ErrorOr<NonnullOwnPtr<ZweipunktSharedFrameBuffer>> ZweipunktSharedFrameBuffer::create(size_t frame_size_in_bytes)
 {
     auto page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
     auto size = frame_size_in_bytes + frame_size_in_bytes / 4;
@@ -49,20 +49,20 @@ ErrorOr<NonnullOwnPtr<EmacsSharedFrameBuffer>> EmacsSharedFrameBuffer::create(si
         return Error::from_syscall("mmap"sv, mmap_errno);
     }
 
-    auto buffer = adopt_own(*new EmacsSharedFrameBuffer);
+    auto buffer = adopt_own(*new ZweipunktSharedFrameBuffer);
     buffer->m_name = move(name);
     buffer->m_data = static_cast<u8*>(data);
     buffer->m_size = size;
     return buffer;
 }
 
-EmacsSharedFrameBuffer::~EmacsSharedFrameBuffer()
+ZweipunktSharedFrameBuffer::~ZweipunktSharedFrameBuffer()
 {
     ::munmap(m_data, m_size);
     ::shm_unlink(m_name.characters());
 }
 
-EmacsFrameEncoder::~EmacsFrameEncoder()
+ZweipunktFrameEncoder::~ZweipunktFrameEncoder()
 {
     if (m_compression_context)
         ZSTD_freeCCtx(static_cast<ZSTD_CCtx*>(m_compression_context));
@@ -73,7 +73,7 @@ static bool red_is_low_byte(Gfx::Bitmap const& bitmap)
     return bitmap.format() == Gfx::BitmapFormat::RGBA8888 || bitmap.format() == Gfx::BitmapFormat::RGBx8888;
 }
 
-void EmacsFrameEncoder::copy_pixels(Gfx::Bitmap const& bitmap, Gfx::IntRect rect, Bytes destination, size_t row_stride)
+void ZweipunktFrameEncoder::copy_pixels(Gfx::Bitmap const& bitmap, Gfx::IntRect rect, Bytes destination, size_t row_stride)
 {
     VERIFY(Gfx::IntRect { {}, bitmap.size() }.contains(rect));
     auto row_size = static_cast<size_t>(rect.width()) * 4;
@@ -97,7 +97,7 @@ void EmacsFrameEncoder::copy_pixels(Gfx::Bitmap const& bitmap, Gfx::IntRect rect
     }
 }
 
-ErrorOr<void> EmacsFrameEncoder::append_raw(ByteBuffer& record, Gfx::Bitmap const& bitmap, Gfx::IntRect rect)
+ErrorOr<void> ZweipunktFrameEncoder::append_raw(ByteBuffer& record, Gfx::Bitmap const& bitmap, Gfx::IntRect rect)
 {
     auto size = static_cast<size_t>(rect.width()) * rect.height() * 4;
     auto offset = record.size();
@@ -106,7 +106,7 @@ ErrorOr<void> EmacsFrameEncoder::append_raw(ByteBuffer& record, Gfx::Bitmap cons
     return {};
 }
 
-ErrorOr<bool> EmacsFrameEncoder::append_zstd(ByteBuffer& record, Gfx::Bitmap const& bitmap, Gfx::IntRect rect)
+ErrorOr<bool> ZweipunktFrameEncoder::append_zstd(ByteBuffer& record, Gfx::Bitmap const& bitmap, Gfx::IntRect rect)
 {
     if (!m_compression_context) {
         auto* context = ZSTD_createCCtx();

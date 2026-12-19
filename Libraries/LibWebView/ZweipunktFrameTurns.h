@@ -14,17 +14,17 @@
 
 namespace WebView {
 
-// The views of an Emacs server take turns sending frame records on the one connection. A view gets a turn only while
-// the connection holds fewer unread bytes than a budget, no other view is between the bands of a frame, and no view
-// that has waited longer still waits. A view that does not get a turn waits, and is told when to ask again.
+// The views of a server take turns sending frame records on the one connection. A view gets a turn only while the
+// connection holds fewer unread bytes than a budget, no other view is between the bands of a frame, and no view that
+// has waited longer still waits. A view that does not get a turn waits, and is told when to ask again.
 //
 // A turn that was given is ended with end_turn(), whatever the view did with it. The unread bytes then exceed the
 // budget by at most one frame record, as each turn adds at most one and none is given at or above the budget.
-class WEBVIEW_API EmacsFrameTurns {
+class WEBVIEW_API ZweipunktFrameTurns {
 public:
     using ViewId = u32;
 
-    explicit EmacsFrameTurns(size_t budget)
+    explicit ZweipunktFrameTurns(size_t budget)
         : m_budget(budget)
     {
     }

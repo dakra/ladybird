@@ -127,7 +127,7 @@ find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
 
-# The Emacs headless mode compresses frames with zstd, and is not built on Windows.
+# The server zweipunkt compresses frames with zstd, and is not built on Windows.
 if (NOT WIN32)
     find_package(zstd CONFIG REQUIRED)
 endif()

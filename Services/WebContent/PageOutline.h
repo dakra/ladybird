@@ -18,8 +18,9 @@ namespace WebContent::PageOutline {
 // (PageElements::ref_of()). A long name is cut.
 String name_of(Web::Page&, Web::DOM::Element&, u64 first_new_ref);
 
-// An outline of the page's top-level document for the UI process, as the Emacs protocol describes it: a line for each
-// element and each piece of text that the accessibility tree has, and for each element a ref (PageElements::ref_of()).
+// An outline of the page's top-level document for the UI process, as the zweipunkt protocol describes it: a line for
+// each element and each piece of text that the accessibility tree has, and for each element a ref
+// (PageElements::ref_of()).
 // With a selector or a ref it is that of the element they find (PageElements::find()), with what is in it, and with a
 // frame that of the document of that navigable, which this process hosts. The document of a frame in this process is
 // below the line of the frame.

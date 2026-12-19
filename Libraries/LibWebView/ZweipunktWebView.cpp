@@ -30,14 +30,14 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
-#include <LibWebView/EmacsProtocol.h>
-#include <LibWebView/EmacsServer.h>
-#include <LibWebView/EmacsTransport.h>
-#include <LibWebView/EmacsWebView.h>
 #include <LibWebView/PageBackingStores.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentPage.h>
+#include <LibWebView/ZweipunktProtocol.h>
+#include <LibWebView/ZweipunktServer.h>
+#include <LibWebView/ZweipunktTransport.h>
+#include <LibWebView/ZweipunktWebView.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -54,17 +54,17 @@ using Web::UIEvents::KeyModifier;
 using Web::UIEvents::MouseButton;
 
 // The most pixel bytes one frame record carries. A larger rectangle goes out as bands of rows.
-static constexpr size_t maximum_pixel_bytes_per_record = EmacsProtocol::maximum_record_length - 1 - EmacsProtocol::frame_header_size;
+static constexpr size_t maximum_pixel_bytes_per_record = ZweipunktProtocol::maximum_record_length - 1 - ZweipunktProtocol::frame_header_size;
 // A smaller rectangle than this is sent as it is, since compressing it saves little.
 static constexpr size_t minimum_pixel_bytes_to_compress = 16 * KiB;
 
-using EmacsProtocol::maximum_device_pixel_ratio;
-using EmacsProtocol::maximum_text_bytes;
-using EmacsProtocol::maximum_viewport_area;
-using EmacsProtocol::maximum_viewport_dimension;
-using EmacsProtocol::minimum_device_pixel_ratio;
-using EmacsProtocol::Viewport;
-using EmacsProtocol::viewport_from;
+using ZweipunktProtocol::maximum_device_pixel_ratio;
+using ZweipunktProtocol::maximum_text_bytes;
+using ZweipunktProtocol::maximum_viewport_area;
+using ZweipunktProtocol::maximum_viewport_dimension;
+using ZweipunktProtocol::minimum_device_pixel_ratio;
+using ZweipunktProtocol::Viewport;
+using ZweipunktProtocol::viewport_from;
 
 static constexpr double maximum_wheel_delta = 1'000'000;
 static constexpr int maximum_history_delta = 10'000;
@@ -103,7 +103,7 @@ static constexpr auto dialog_in_the_way = "a dialog holds the page up; dialog_cl
 // These make text fit for the wire: valid UTF-8, with a replacement character for what is not, of a bounded length.
 static String wire_text(StringView text)
 {
-    return EmacsProtocol::wire_text(text);
+    return ZweipunktProtocol::wire_text(text);
 }
 
 static String wire_text(String const& text)
@@ -165,7 +165,7 @@ static int integer(JsonObject const& object, StringView key, int fallback = 0)
 // The URL of a page as a console message has it, which is enough to tell the page by.
 static String console_url(URL::URL const& url)
 {
-    return EmacsProtocol::wire_text(url.serialize(), maximum_console_url_bytes);
+    return ZweipunktProtocol::wire_text(url.serialize(), maximum_console_url_bytes);
 }
 
 static JsonValue string_or_null(Optional<String> const& string)
@@ -184,9 +184,9 @@ static JsonValue echoed(JsonObject const& object, StringView key)
 
 // Writes a file that only this user reads. Without a path, the file gets a name in /tmp, where anyone can put a file or
 // a link at a name, so that one is a file this process creates.
-// Without a path the file is <name><suffix> in EmacsTransport::private_directory(), or where there is none or it cannot
-// be made there, /tmp/<name>-XXXXXX<suffix> with XXXXXX chosen at random: anyone can put a file or a link at a name
-// in /tmp.
+// Without a path the file is <name><suffix> in ZweipunktTransport::private_directory(), or where there is none or it
+// cannot be made there, /tmp/<name>-XXXXXX<suffix> with XXXXXX chosen at random: anyone can put a file or a link at a
+// name in /tmp.
 static ErrorOr<ByteString> write_private_file(Optional<ByteString> const& path, StringView default_name, StringView suffix, ReadonlyBytes contents)
 {
     auto fd = -1;
@@ -196,7 +196,7 @@ static ErrorOr<ByteString> write_private_file(Optional<ByteString> const& path, 
         if (fd < 0)
             return Error::from_syscall("open"sv, errno);
     } else {
-        if (auto directory = EmacsTransport::private_directory(); directory.has_value()) {
+        if (auto directory = ZweipunktTransport::private_directory(); directory.has_value()) {
             written_path = ByteString::formatted("{}/{}{}", *directory, default_name, suffix);
             (void)::unlink(written_path.characters());
             fd = ::open(written_path.characters(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -218,9 +218,9 @@ static ErrorOr<ByteString> write_private_file(Optional<ByteString> const& path, 
     return written_path;
 }
 
-NonnullOwnPtr<EmacsWebView> EmacsWebView::create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, EmacsServer& server, u32 id, Optional<CanonicalTraversable&> traversable)
+NonnullOwnPtr<ZweipunktWebView> ZweipunktWebView::create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, ZweipunktServer& server, u32 id, Optional<CanonicalTraversable&> traversable)
 {
-    auto view = adopt_own(*new EmacsWebView(move(theme), viewport_size, device_pixel_ratio, server, id));
+    auto view = adopt_own(*new ZweipunktWebView(move(theme), viewport_size, device_pixel_ratio, server, id));
     // NB: update_visibility() says when the page renders.
     MUST(view->initialize_tab(Web::HTML::VisibilityState::Hidden, traversable));
     view->set_presents_from_cpu_memory(true);
@@ -229,7 +229,7 @@ NonnullOwnPtr<EmacsWebView> EmacsWebView::create(Core::AnonymousBuffer theme, We
     return view;
 }
 
-EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, EmacsServer& server, u32 id)
+ZweipunktWebView::ZweipunktWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, ZweipunktServer& server, u32 id)
     // NB: Nobody is shown the headless view that stands in for a window that the server refuses a view.
     : HeadlessWebView(move(theme), viewport_size, IsPrivate::No, IsShownToAUser::No)
     , m_server(server)
@@ -251,7 +251,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
 
     on_cursor_change = [this](Gfx::Cursor const& cursor) {
         auto cursor_message = message("cursor"sv);
-        cursor_message.set("cursor"sv, EmacsProtocol::css_cursor_name(cursor));
+        cursor_message.set("cursor"sv, ZweipunktProtocol::css_cursor_name(cursor));
         send_latest(move(cursor_message));
     };
 
@@ -344,7 +344,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
             //     something that its reader could look up.
             if (!frame.file.has_value() || frame.file->is_empty())
                 return;
-            kept.file = EmacsProtocol::wire_text(*frame.file, maximum_console_url_bytes);
+            kept.file = ZweipunktProtocol::wire_text(*frame.file, maximum_console_url_bytes);
             kept.line = frame.line;
             kept.column = frame.column;
         };
@@ -412,7 +412,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         if (m_page_requests.size() >= maximum_known_page_requests)
             m_page_requests.take_first();
         // NB: What the parser asks for ahead of the elements has no initiator type, as a few other requests.
-        m_page_requests.set(request_id, { EmacsProtocol::wire_text(ByteString::formatted("{} {}", method, url), maximum_console_url_bytes), !initiator_type.has_value() });
+        m_page_requests.set(request_id, { ZweipunktProtocol::wire_text(ByteString::formatted("{} {}", method, url), maximum_console_url_bytes), !initiator_type.has_value() });
     };
     on_network_response_headers_received = [this](u64 request_id, u32 status_code, Optional<String> const& reason_phrase, Vector<HTTP::Header> const& headers, Requests::CacheState cache_state) {
         did_receive_network_response(request_id, status_code, reason_phrase, headers, cache_state);
@@ -733,13 +733,13 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
     };
 }
 
-EmacsWebView::~EmacsWebView()
+ZweipunktWebView::~ZweipunktWebView()
 {
     // ViewImplementation answers the completions that are still asked for once the members of this class are gone.
     on_completed_js_console_input.clear();
 }
 
-JsonObject EmacsWebView::message(StringView type) const
+JsonObject ZweipunktWebView::message(StringView type) const
 {
     JsonObject object;
     object.set("type"sv, type);
@@ -747,15 +747,15 @@ JsonObject EmacsWebView::message(StringView type) const
     return object;
 }
 
-void EmacsWebView::send(JsonObject const& object)
+void ZweipunktWebView::send(JsonObject const& object)
 {
     // An answer to a control connection goes there whether or not the client knows the view.
     auto request = object.get("request"sv);
-    if (m_client_knows_view || (request.has_value() && EmacsServer::control_connection_of(*request).has_value()))
+    if (m_client_knows_view || (request.has_value() && ZweipunktServer::control_connection_of(*request).has_value()))
         m_server.send(object);
 }
 
-void EmacsWebView::send_latest(JsonObject message)
+void ZweipunktWebView::send_latest(JsonObject message)
 {
     if (!m_client_knows_view)
         return;
@@ -772,7 +772,7 @@ void EmacsWebView::send_latest(JsonObject message)
     send_held_messages();
 }
 
-void EmacsWebView::send_held_messages()
+void ZweipunktWebView::send_held_messages()
 {
     if (m_held_messages.is_empty() || m_server.connection_is_behind() || !m_server.client_has_read(m_end_of_sent_latest_messages))
         return;
@@ -782,13 +782,13 @@ void EmacsWebView::send_held_messages()
     m_end_of_sent_latest_messages = m_server.end_of_stream();
 }
 
-void EmacsWebView::did_start_download()
+void ZweipunktWebView::did_start_download()
 {
     if (closes_for_download())
         close_for_page();
 }
 
-void EmacsWebView::close_for_page()
+void ZweipunktWebView::close_for_page()
 {
     withdraw_page_requests();
     end_hint_session(HintSessionEnd::Cancelled);
@@ -799,32 +799,32 @@ void EmacsWebView::close_for_page()
     m_server.view_did_close({}, m_id);
 }
 
-void EmacsWebView::send_error(StringView text, JsonValue request)
+void ZweipunktWebView::send_error(StringView text, JsonValue request)
 {
     m_server.send_error(m_id, text, move(request));
 }
 
-void EmacsWebView::confirm_command(JsonObject const& object)
+void ZweipunktWebView::confirm_command(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
-    if (!EmacsServer::control_connection_of(request).has_value())
+    if (!ZweipunktServer::control_connection_of(request).has_value())
         return;
     auto done = message("done"sv);
     done.set("request"sv, move(request));
     send(done);
 }
 
-void EmacsWebView::fail_pending_requests(StringView text)
+void ZweipunktWebView::fail_pending_requests(StringView text)
 {
     auto requests = move(m_pending_requests);
     for (auto& [id, pending] : requests)
         send_error(text, move(pending.request));
 }
 
-void EmacsWebView::drop_requests_from(Optional<u64> control_connection)
+void ZweipunktWebView::drop_requests_from(Optional<u64> control_connection)
 {
     auto is_dropped = [&](JsonValue const& request) {
-        return EmacsServer::control_connection_of(request) == control_connection;
+        return ZweipunktServer::control_connection_of(request) == control_connection;
     };
     m_pending_requests.remove_all_matching([&](auto, auto const& pending) { return is_dropped(pending.request); });
     m_element_requests.remove_all_matching([&](auto, auto& element) {
@@ -838,7 +838,7 @@ void EmacsWebView::drop_requests_from(Optional<u64> control_connection)
         (void)take_pending_screenshot();
 }
 
-JsonValue EmacsWebView::open_dialog_message() const
+JsonValue ZweipunktWebView::open_dialog_message() const
 {
     for (auto const& request : m_open_requests) {
         if (request.kind == RequestKind::Dialog)
@@ -847,21 +847,21 @@ JsonValue EmacsWebView::open_dialog_message() const
     return {};
 }
 
-Optional<String> EmacsWebView::load_error() const
+Optional<String> ZweipunktWebView::load_error() const
 {
     if (!has_traversable())
         return {};
     return traversable().active_document().load_failure().map([](auto const& reason) { return wire_text(reason); });
 }
 
-Optional<u16> EmacsWebView::response_status() const
+Optional<u16> ZweipunktWebView::response_status() const
 {
     if (!has_traversable())
         return {};
     return traversable().active_document().response_status();
 }
 
-void EmacsWebView::add_state_to(JsonObject& answer) const
+void ZweipunktWebView::add_state_to(JsonObject& answer) const
 {
     answer.set("url"sv, wire_text(displayed_url()));
     answer.set("title"sv, wire_text(title()));
@@ -881,7 +881,7 @@ void EmacsWebView::add_state_to(JsonObject& answer) const
     answer.set("errors"sv, m_console_error_count);
 }
 
-JsonObject EmacsWebView::description() const
+JsonObject ZweipunktWebView::description() const
 {
     JsonObject object;
     object.set("view"sv, m_id);
@@ -897,24 +897,24 @@ JsonObject EmacsWebView::description() const
     return object;
 }
 
-void EmacsWebView::did_change_state()
+void ZweipunktWebView::did_change_state()
 {
     schedule_state();
 }
 
-void EmacsWebView::update_zoom()
+void ZweipunktWebView::update_zoom()
 {
     HeadlessWebView::update_zoom();
     schedule_state();
 }
 
 // One navigation changes several parts of the state, and the client gets the whole of it once.
-void EmacsWebView::schedule_state()
+void ZweipunktWebView::schedule_state()
 {
     if (m_state_scheduled)
         return;
     m_state_scheduled = true;
-    Core::deferred_invoke([weak_this = make_weak_ptr<EmacsWebView>()] {
+    Core::deferred_invoke([weak_this = make_weak_ptr<ZweipunktWebView>()] {
         if (!weak_this)
             return;
         weak_this->m_state_scheduled = false;
@@ -922,7 +922,7 @@ void EmacsWebView::schedule_state()
     });
 }
 
-void EmacsWebView::send_state()
+void ZweipunktWebView::send_state()
 {
     auto state = message("state"sv);
     state.set("url"sv, wire_text(displayed_url()));
@@ -940,14 +940,14 @@ void EmacsWebView::send_state()
 }
 
 // A new client, or a view that gets the focus again, is sent the state even when it repeats the last one sent.
-void EmacsWebView::resend_input_method_state()
+void ZweipunktWebView::resend_input_method_state()
 {
     m_last_sent_input_method_state = {};
     if (on_input_method_state_change)
         on_input_method_state_change();
 }
 
-void EmacsWebView::client_went_away()
+void ZweipunktWebView::client_went_away()
 {
     // The labels were for the client that asked for them, as are the answers it waits for.
     end_hint_session(HintSessionEnd::Silently);
@@ -970,7 +970,7 @@ void EmacsWebView::client_went_away()
 // for the next one. Its page renders then, and while a screenshot of it is being taken. The page of a view with an
 // owner always renders: to its scripts a page that a program works on is in no background tab, whose animation frames
 // and observers do not run and whose timers are slowed.
-void EmacsWebView::update_visibility()
+void ZweipunktWebView::update_visibility()
 {
     if (is_visible_to_client())
         schedule_frame_flush();
@@ -991,7 +991,7 @@ void EmacsWebView::update_visibility()
     set_system_visibility_state(renders ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
 }
 
-void EmacsWebView::stop_sending_frame()
+void ZweipunktWebView::stop_sending_frame()
 {
     m_remaining_bands.clear();
     m_frame_needs_full = true;
@@ -1000,7 +1000,7 @@ void EmacsWebView::stop_sending_frame()
 
 // A view that no client is shown needs no segment and no pixels to compress until it is shown, when it sends a whole
 // frame anyway. The segment goes once the client is done with the frame in it.
-void EmacsWebView::release_hidden_frame_buffers()
+void ZweipunktWebView::release_hidden_frame_buffers()
 {
     if (is_visible_to_client() || m_frame_in_flight)
         return;
@@ -1009,7 +1009,7 @@ void EmacsWebView::release_hidden_frame_buffers()
     m_frame_encoder.release_scratch();
 }
 
-void EmacsWebView::client_stopped_using_shared_memory()
+void ZweipunktWebView::client_stopped_using_shared_memory()
 {
     m_shared_frame_buffer = nullptr;
     m_retired_shared_frame_buffer = nullptr;
@@ -1017,7 +1017,7 @@ void EmacsWebView::client_stopped_using_shared_memory()
     schedule_frame_flush();
 }
 
-void EmacsWebView::client_changed()
+void ZweipunktWebView::client_changed()
 {
     client_went_away();
     m_client_knows_view = true;
@@ -1034,7 +1034,7 @@ void EmacsWebView::client_changed()
     schedule_frame_flush();
 }
 
-void EmacsWebView::client_cannot_use_shared_memory()
+void ZweipunktWebView::client_cannot_use_shared_memory()
 {
     m_shared_frame_buffer = nullptr;
     m_retired_shared_frame_buffer = nullptr;
@@ -1043,18 +1043,18 @@ void EmacsWebView::client_cannot_use_shared_memory()
     schedule_frame_flush();
 }
 
-void EmacsWebView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
+void ZweipunktWebView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
 {
     m_pending_damage = m_pending_damage.has_value() ? m_pending_damage->united(damage_rect) : damage_rect;
     schedule_frame_flush();
 }
 
-void EmacsWebView::schedule_frame_flush()
+void ZweipunktWebView::schedule_frame_flush()
 {
     if (m_frame_flush_scheduled)
         return;
     m_frame_flush_scheduled = true;
-    Core::deferred_invoke([weak_this = make_weak_ptr<EmacsWebView>()] {
+    Core::deferred_invoke([weak_this = make_weak_ptr<ZweipunktWebView>()] {
         if (!weak_this)
             return;
         weak_this->m_frame_flush_scheduled = false;
@@ -1062,7 +1062,7 @@ void EmacsWebView::schedule_frame_flush()
     });
 }
 
-void EmacsWebView::flush_frame()
+void ZweipunktWebView::flush_frame()
 {
     // The client has one frame record at a time. What changes meanwhile is sent once it has acknowledged that. A view the
     // client has hidden sends nothing.
@@ -1097,14 +1097,14 @@ void EmacsWebView::flush_frame()
     }
 }
 
-ErrorOr<bool> EmacsWebView::write_frame_to_shared_memory(Gfx::Bitmap const& bitmap, Gfx::IntSize frame_size, Gfx::IntRect rect, bool whole_frame)
+ErrorOr<bool> ZweipunktWebView::write_frame_to_shared_memory(Gfx::Bitmap const& bitmap, Gfx::IntSize frame_size, Gfx::IntRect rect, bool whole_frame)
 {
     auto row_stride = static_cast<size_t>(frame_size.width()) * 4;
     auto frame_bytes = row_stride * frame_size.height();
 
     auto announced_new_segment = false;
     if (!m_shared_frame_buffer || m_shared_frame_buffer->size() < frame_bytes) {
-        auto buffer = TRY(EmacsSharedFrameBuffer::create(frame_bytes));
+        auto buffer = TRY(ZweipunktSharedFrameBuffer::create(frame_bytes));
         m_retired_shared_frame_buffer = move(m_shared_frame_buffer);
         m_shared_frame_buffer = move(buffer);
 
@@ -1120,11 +1120,11 @@ ErrorOr<bool> EmacsWebView::write_frame_to_shared_memory(Gfx::Bitmap const& bitm
     m_shared_frame_size = frame_size;
 
     auto offset = rect.y() * row_stride + static_cast<size_t>(rect.x()) * 4;
-    EmacsFrameEncoder::copy_pixels(bitmap, rect, m_shared_frame_buffer->bytes().slice(offset), row_stride);
+    ZweipunktFrameEncoder::copy_pixels(bitmap, rect, m_shared_frame_buffer->bytes().slice(offset), row_stride);
     return announced_new_segment;
 }
 
-ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize frame_size, double device_pixel_ratio)
+ErrorOr<void> ZweipunktWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize frame_size, double device_pixel_ratio)
 {
     Gfx::IntRect frame_rect { {}, frame_size };
     if (frame_rect.is_empty())
@@ -1145,7 +1145,7 @@ ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize f
         }
     } else if (m_frame_needs_full) {
         rect = frame_rect;
-        flags |= EmacsProtocol::frame_flag_full;
+        flags |= ZweipunktProtocol::frame_flag_full;
         m_pending_damage.clear();
     } else {
         if (!m_pending_damage.has_value())
@@ -1157,37 +1157,37 @@ ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize f
     }
 
     auto encoding_started = MonotonicTime::now();
-    auto encoding = EmacsProtocol::FrameEncoding::Raw;
+    auto encoding = ZweipunktProtocol::FrameEncoding::Raw;
     if (m_server.client_uses_shared_memory()) {
-        auto announced_new_segment = write_frame_to_shared_memory(bitmap, frame_size, rect, (flags & EmacsProtocol::frame_flag_full) != 0);
+        auto announced_new_segment = write_frame_to_shared_memory(bitmap, frame_size, rect, (flags & ZweipunktProtocol::frame_flag_full) != 0);
         if (announced_new_segment.is_error()) {
             dbgln("zweipunkt: view {}: cannot share a frame in memory: {}", m_id, announced_new_segment.error());
         } else {
-            encoding = EmacsProtocol::FrameEncoding::Shm;
+            encoding = ZweipunktProtocol::FrameEncoding::Shm;
             m_remaining_bands.clear();
             if (announced_new_segment.value()) {
                 rect = frame_rect;
-                flags |= EmacsProtocol::frame_flag_full;
+                flags |= ZweipunktProtocol::frame_flag_full;
             }
         }
     }
 
-    if (encoding != EmacsProtocol::FrameEncoding::Shm) {
+    if (encoding != ZweipunktProtocol::FrameEncoding::Shm) {
         auto row_bytes = static_cast<size_t>(rect.width()) * 4;
         auto rows_per_record = static_cast<int>(max<size_t>(1, maximum_pixel_bytes_per_record / row_bytes));
         if (rect.height() > rows_per_record) {
             m_remaining_bands = Gfx::IntRect { rect.x(), rect.y() + rows_per_record, rect.width(), rect.height() - rows_per_record };
             rect.set_height(rows_per_record);
-            flags |= EmacsProtocol::frame_flag_more;
+            flags |= ZweipunktProtocol::frame_flag_more;
         } else {
             m_remaining_bands.clear();
         }
 
         if (m_server.client_accepts_zstd() && row_bytes * rect.height() >= minimum_pixel_bytes_to_compress)
-            encoding = EmacsProtocol::FrameEncoding::Zstd;
+            encoding = ZweipunktProtocol::FrameEncoding::Zstd;
     }
 
-    EmacsProtocol::FrameHeader header {
+    ZweipunktProtocol::FrameHeader header {
         .seq = m_frame_seq + 1,
         .view = m_id,
         .width = static_cast<u32>(frame_size.width()),
@@ -1202,32 +1202,32 @@ ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize f
     };
 
     ByteBuffer record;
-    EmacsProtocol::begin_record(record, EmacsProtocol::RecordKind::Frame);
-    EmacsProtocol::append_frame_header(record, header);
+    ZweipunktProtocol::begin_record(record, ZweipunktProtocol::RecordKind::Frame);
+    ZweipunktProtocol::append_frame_header(record, header);
     switch (encoding) {
-    case EmacsProtocol::FrameEncoding::Raw:
+    case ZweipunktProtocol::FrameEncoding::Raw:
         TRY(m_frame_encoder.append_raw(record, bitmap, rect));
         break;
-    case EmacsProtocol::FrameEncoding::Zstd:
+    case ZweipunktProtocol::FrameEncoding::Zstd:
         // Pixels that do not compress go as they are.
         if (!TRY(m_frame_encoder.append_zstd(record, bitmap, rect))) {
-            header.encoding = encoding = EmacsProtocol::FrameEncoding::Raw;
-            record.resize(EmacsProtocol::record_header_size);
-            EmacsProtocol::append_frame_header(record, header);
+            header.encoding = encoding = ZweipunktProtocol::FrameEncoding::Raw;
+            record.resize(ZweipunktProtocol::record_header_size);
+            ZweipunktProtocol::append_frame_header(record, header);
             TRY(m_frame_encoder.append_raw(record, bitmap, rect));
         }
         break;
-    case EmacsProtocol::FrameEncoding::Shm: {
+    case ZweipunktProtocol::FrameEncoding::Shm: {
         // The frame starts at the beginning of the segment.
         u64 offset = 0;
         record.append(&offset, sizeof(offset));
         break;
     }
     }
-    TRY(EmacsProtocol::finish_record(record));
+    TRY(ZweipunktProtocol::finish_record(record));
 
     // Whole frames are rare, and their cost is what a slow connection or a large view shows first.
-    if (flags & EmacsProtocol::frame_flag_full) {
+    if (flags & ZweipunktProtocol::frame_flag_full) {
         static constexpr Array encoding_names = { "raw"sv, "zstd"sv, "shm"sv };
         dbgln("zweipunkt: view {}: whole frame {}x{}@{} as {}: {} bytes in {} ms", m_id, frame_size.width(), frame_size.height(), device_pixel_ratio, encoding_names[to_underlying(encoding)], record.size(), (MonotonicTime::now() - encoding_started).to_milliseconds());
     }
@@ -1240,7 +1240,7 @@ ErrorOr<void> EmacsWebView::send_frame(Gfx::Bitmap const& bitmap, Gfx::IntSize f
     return {};
 }
 
-void EmacsWebView::handle_frame_ack(JsonObject const& ack)
+void ZweipunktWebView::handle_frame_ack(JsonObject const& ack)
 {
     if (!m_frame_in_flight || ack.get_u32("seq"sv) != m_frame_seq)
         return;
@@ -1252,11 +1252,11 @@ void EmacsWebView::handle_frame_ack(JsonObject const& ack)
         schedule_frame_flush();
 }
 
-void EmacsWebView::set_viewport(JsonObject const& object)
+void ZweipunktWebView::set_viewport(JsonObject const& object)
 {
     // The client sizes the views that it shows, to the windows of its user.
     auto request = echoed(object, "request"sv);
-    if (EmacsServer::control_connection_of(request).has_value() && is_visible_to_client()) {
+    if (ZweipunktServer::control_connection_of(request).has_value() && is_visible_to_client()) {
         send_error("the client shows the view and gives it its size"sv, move(request));
         return;
     }
@@ -1268,7 +1268,7 @@ void EmacsWebView::set_viewport(JsonObject const& object)
     m_device_pixel_ratio = viewport.value().device_pixel_ratio;
     reset_viewport_size(viewport.value().size);
     m_frame_needs_full = true;
-    if (!EmacsServer::control_connection_of(request).has_value())
+    if (!ZweipunktServer::control_connection_of(request).has_value())
         return;
     // The answer has the size that the view took, which can be less than was asked for.
     auto done = message("done"sv);
@@ -1279,7 +1279,7 @@ void EmacsWebView::set_viewport(JsonObject const& object)
     send(done);
 }
 
-void EmacsWebView::handle_message(StringView type, JsonObject const& object)
+void ZweipunktWebView::handle_message(StringView type, JsonObject const& object)
 {
     if (type == "frame_ack"sv) {
         handle_frame_ack(object);
@@ -1395,10 +1395,10 @@ static Web::MouseEvent mouse_event(Web::MouseEvent::Type type, Gfx::IntPoint pos
     return event;
 }
 
-void EmacsWebView::handle_mouse(JsonObject const& object)
+void ZweipunktWebView::handle_mouse(JsonObject const& object)
 {
     auto kind = object.get_string("kind"sv).value_or({});
-    auto modifiers = EmacsProtocol::modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
+    auto modifiers = ZweipunktProtocol::modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
 
     auto viewport = viewport_size().to_type<int>();
     Gfx::IntPoint position {
@@ -1408,7 +1408,7 @@ void EmacsWebView::handle_mouse(JsonObject const& object)
 
     auto button = MouseButton::None;
     if (auto name = object.get_string("button"sv); name.has_value())
-        button = EmacsProtocol::mouse_button_from_name(*name).value_or(MouseButton::None);
+        button = ZweipunktProtocol::mouse_button_from_name(*name).value_or(MouseButton::None);
 
     // The client says which buttons are held after the event. For one that does not, the presses and releases count.
     auto held_buttons = object.get_array("buttons"sv);
@@ -1416,7 +1416,7 @@ void EmacsWebView::handle_mouse(JsonObject const& object)
         m_held_mouse_buttons = MouseButton::None;
         held_buttons->for_each([&](JsonValue const& name) {
             if (name.is_string())
-                m_held_mouse_buttons |= EmacsProtocol::mouse_button_from_name(name.as_string()).value_or(MouseButton::None);
+                m_held_mouse_buttons |= ZweipunktProtocol::mouse_button_from_name(name.as_string()).value_or(MouseButton::None);
         });
     }
 
@@ -1480,7 +1480,7 @@ static Web::KeyEvent key_event(Web::KeyEvent::Type type, KeyCode key, u32 code_p
     return event;
 }
 
-void EmacsWebView::handle_key(JsonObject const& object)
+void ZweipunktWebView::handle_key(JsonObject const& object)
 {
     auto kind = object.get_string("kind"sv).value_or({});
     if (kind != "down"sv && kind != "up"sv) {
@@ -1491,7 +1491,7 @@ void EmacsWebView::handle_key(JsonObject const& object)
 
     auto key = KeyCode::Key_Invalid;
     if (auto name = object.get_string("key"sv); name.has_value()) {
-        if (auto key_code = EmacsProtocol::key_code_from_name(*name); key_code.has_value())
+        if (auto key_code = ZweipunktProtocol::key_code_from_name(*name); key_code.has_value())
             key = *key_code;
         else
             dbgln("zweipunkt: view {}: unknown key name '{}'", m_id, *name);
@@ -1507,12 +1507,12 @@ void EmacsWebView::handle_key(JsonObject const& object)
         code_point = static_cast<u32>(*requested);
     }
 
-    auto modifiers = EmacsProtocol::modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
+    auto modifiers = ZweipunktProtocol::modifiers_from_protocol(object.get_u32("modifiers"sv).value_or(0));
     enqueue_input_event(key_event(is_down ? Web::KeyEvent::Type::KeyDown : Web::KeyEvent::Type::KeyUp, key, code_point, modifiers, object.get_bool("repeat"sv).value_or(false)));
 }
 
 // A step with a request is answered once the page that it leads to is there, as a click is.
-void EmacsWebView::handle_history(JsonObject const& object)
+void ZweipunktWebView::handle_history(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
     auto delta = integer(object, "delta"sv);
@@ -1529,7 +1529,7 @@ void EmacsWebView::handle_history(JsonObject const& object)
         send_error("history needs a delta that is not 0"sv, move(request));
         return;
     }
-    auto wait = EmacsProtocol::element_request_from("history"sv, object);
+    auto wait = ZweipunktProtocol::element_request_from("history"sv, object);
     if (wait.is_error()) {
         send_error(wait.error().string_literal(), move(request));
         return;
@@ -1552,7 +1552,7 @@ void EmacsWebView::handle_history(JsonObject const& object)
     ask_about_element(id);
 }
 
-void EmacsWebView::handle_load(JsonObject const& object)
+void ZweipunktWebView::handle_load(JsonObject const& object)
 {
     auto text = object.get_string("url"sv);
     if (!text.has_value()) {
@@ -1569,7 +1569,7 @@ void EmacsWebView::handle_load(JsonObject const& object)
     confirm_command(object);
 }
 
-void EmacsWebView::handle_find(JsonObject const& object)
+void ZweipunktWebView::handle_find(JsonObject const& object)
 {
     m_find_query = object.get_string("query"sv).value_or({});
     if (m_find_query.is_empty()) {
@@ -1581,7 +1581,7 @@ void EmacsWebView::handle_find(JsonObject const& object)
     find_in_page(Utf16String::from_utf8(m_find_query), case_sensitivity);
 }
 
-void EmacsWebView::handle_edit(JsonObject const& object)
+void ZweipunktWebView::handle_edit(JsonObject const& object)
 {
     auto operation = object.get_string("op"sv).value_or({});
     if (operation == "select_all"sv) {
@@ -1598,7 +1598,7 @@ void EmacsWebView::handle_edit(JsonObject const& object)
     }
 }
 
-void EmacsWebView::handle_paste(JsonObject const& object)
+void ZweipunktWebView::handle_paste(JsonObject const& object)
 {
     auto text = object.get_string("text"sv);
     if (!text.has_value()) {
@@ -1612,13 +1612,13 @@ void EmacsWebView::handle_paste(JsonObject const& object)
     paste_from_clipboard(Web::Clipboard::PasteMode::PlainTextOnly);
 }
 
-void EmacsWebView::handle_request_selection(JsonObject const& object)
+void ZweipunktWebView::handle_request_selection(JsonObject const& object)
 {
-    auto id = add_pending_request(PendingRequestKind::Selection, echoed(object, "request"sv), AK::Duration::from_milliseconds(EmacsProtocol::default_eval_timeout_in_milliseconds), "the page gave no selection"sv);
+    auto id = add_pending_request(PendingRequestKind::Selection, echoed(object, "request"sv), AK::Duration::from_milliseconds(ZweipunktProtocol::default_eval_timeout_in_milliseconds), "the page gave no selection"sv);
     if (!id.has_value())
         return;
     selected_text()
-        ->when_resolved([weak_this = make_weak_ptr<EmacsWebView>(), id = *id](ByteString const& text) {
+        ->when_resolved([weak_this = make_weak_ptr<ZweipunktWebView>(), id = *id](ByteString const& text) {
             auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {};
             if (!pending.has_value())
                 return;
@@ -1627,20 +1627,20 @@ void EmacsWebView::handle_request_selection(JsonObject const& object)
             selection.set("text"sv, wire_text(text));
             weak_this->send(selection);
         })
-        .when_rejected([weak_this = make_weak_ptr<EmacsWebView>(), id = *id](Error const& error) {
+        .when_rejected([weak_this = make_weak_ptr<ZweipunktWebView>(), id = *id](Error const& error) {
             if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
                 weak_this->send_error(wire_formatted("there is no selection: {}", error), pending->request);
         });
 }
 
-Optional<u64> EmacsWebView::add_pending_request(PendingRequestKind kind, JsonValue request, AK::Duration timeout, StringView timeout_text)
+Optional<u64> ZweipunktWebView::add_pending_request(PendingRequestKind kind, JsonValue request, AK::Duration timeout, StringView timeout_text)
 {
     if (!page().is_open()) {
         send_error("the page crashed"sv, move(request));
         return {};
     }
     auto id = m_server.next_request_id();
-    auto timer = Core::Timer::create_single_shot(timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id, timeout_text, milliseconds = timeout.to_milliseconds()] {
+    auto timer = Core::Timer::create_single_shot(timeout, [weak_this = make_weak_ptr<ZweipunktWebView>(), id, timeout_text, milliseconds = timeout.to_milliseconds()] {
         if (auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {}; pending.has_value())
             weak_this->send_error(wire_formatted("{} within {} ms", timeout_text, milliseconds), pending->request);
     });
@@ -1649,7 +1649,7 @@ Optional<u64> EmacsWebView::add_pending_request(PendingRequestKind kind, JsonVal
     return id;
 }
 
-Optional<EmacsWebView::PendingRequest> EmacsWebView::take_pending_request(PendingRequestKind kind, WebContentPage const& page, u64 request_id)
+Optional<ZweipunktWebView::PendingRequest> ZweipunktWebView::take_pending_request(PendingRequestKind kind, WebContentPage const& page, u64 request_id)
 {
     auto found = m_pending_requests.find(request_id);
     if (found == m_pending_requests.end() || found->value.page.ptr() != &page || found->value.kind != kind)
@@ -1657,25 +1657,25 @@ Optional<EmacsWebView::PendingRequest> EmacsWebView::take_pending_request(Pendin
     return m_pending_requests.take(request_id);
 }
 
-void EmacsWebView::handle_eval(JsonObject const& object)
+void ZweipunktWebView::handle_eval(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
-    auto eval = EmacsProtocol::eval_from(object);
+    auto eval = ZweipunktProtocol::eval_from(object);
     if (request.is_null() || eval.is_error()) {
         send_error(request.is_null() ? "eval needs a request"sv : eval.error().string_literal(), request);
         return;
     }
     // NB: A page that shows a dialog runs no script.
-    if (EmacsServer::control_connection_of(request).has_value() && dialog_that_holds_the_page_up().has_value()) {
+    if (ZweipunktServer::control_connection_of(request).has_value() && dialog_that_holds_the_page_up().has_value()) {
         send_error(dialog_in_the_way, move(request));
         return;
     }
     auto id = add_pending_request(PendingRequestKind::Eval, move(request), eval.value().timeout, "the script gave no value"sv);
     if (id.has_value())
-        page().async_evaluate_script(*id, eval.value().source, eval.value().print, EmacsProtocol::maximum_eval_value_bytes);
+        page().async_evaluate_script(*id, eval.value().source, eval.value().print, ZweipunktProtocol::maximum_eval_value_bytes);
 }
 
-void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, bool threw, String const& json_or_message)
+void ZweipunktWebView::did_evaluate_script(WebContentPage& page, u64 request_id, bool threw, String const& json_or_message)
 {
     auto pending = take_pending_request(PendingRequestKind::Eval, page, request_id);
     if (!pending.has_value())
@@ -1686,7 +1686,7 @@ void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, boo
         send_error(json_or_message, move(request));
         return;
     }
-    auto value = EmacsProtocol::eval_value_from_json(json_or_message);
+    auto value = ZweipunktProtocol::eval_value_from_json(json_or_message);
     if (value.is_error()) {
         send_error(wire_formatted("the value cannot be sent: {}", value.error()), move(request));
         return;
@@ -1697,11 +1697,11 @@ void EmacsWebView::did_evaluate_script(WebContentPage& page, u64 request_id, boo
     send(result);
 }
 
-void EmacsWebView::handle_complete(JsonObject const& object)
+void ZweipunktWebView::handle_complete(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
     auto source = object.get_string("source"sv);
-    auto timeout = EmacsProtocol::timeout_from(object);
+    auto timeout = ZweipunktProtocol::timeout_from(object);
     if (request.is_null()) {
         send_error("complete needs a request"sv, request);
         return;
@@ -1717,7 +1717,7 @@ void EmacsWebView::handle_complete(JsonObject const& object)
     auto id = add_pending_request(PendingRequestKind::Completion, move(request), timeout.value(), "the page gave no completions"sv);
     if (!id.has_value())
         return;
-    complete_js_console_input(*source, [weak_this = make_weak_ptr<EmacsWebView>(), id = *id](ErrorOr<DevTools::DevToolsDelegate::ConsoleInputCompletion> completion) {
+    complete_js_console_input(*source, [weak_this = make_weak_ptr<ZweipunktWebView>(), id = *id](ErrorOr<DevTools::DevToolsDelegate::ConsoleInputCompletion> completion) {
         auto pending = weak_this ? weak_this->m_pending_requests.take(id) : OptionalNone {};
         if (!pending.has_value())
             return;
@@ -1737,7 +1737,7 @@ void EmacsWebView::handle_complete(JsonObject const& object)
     });
 }
 
-void EmacsWebView::keep_console_message(ConsoleMessage kept)
+void ZweipunktWebView::keep_console_message(ConsoleMessage kept)
 {
     ++m_console_message_count;
     if (kept.level == "error"sv)
@@ -1756,7 +1756,7 @@ void EmacsWebView::keep_console_message(ConsoleMessage kept)
 
 // The page of another process numbers its requests anew. None of its requests has been seen when it comes to display
 // the view.
-void EmacsWebView::forget_requests_of_another_page()
+void ZweipunktWebView::forget_requests_of_another_page()
 {
     if (m_page_of_requests == &page())
         return;
@@ -1766,7 +1766,7 @@ void EmacsWebView::forget_requests_of_another_page()
     m_requests_failed_ahead.clear();
 }
 
-void EmacsWebView::keep_failed_request(PageRequest const& request, StringView how)
+void ZweipunktWebView::keep_failed_request(PageRequest const& request, StringView how)
 {
     // NB: An element asks again for what the parser asked for ahead of it and did not get, unless the cache of the page
     //     has that answer, and asks itself while the parser's request is on its way. The two requests fail as one.
@@ -1788,7 +1788,7 @@ void EmacsWebView::keep_failed_request(PageRequest const& request, StringView ho
     keep_console_message(move(kept));
 }
 
-void EmacsWebView::send_to_client(ConsoleMessage const& kept)
+void ZweipunktWebView::send_to_client(ConsoleMessage const& kept)
 {
     auto console = message("console"sv);
     console.set("level"sv, kept.level);
@@ -1797,7 +1797,7 @@ void EmacsWebView::send_to_client(ConsoleMessage const& kept)
 }
 
 // The client gets every message once: those that came while it did not take them when it next does.
-void EmacsWebView::send_kept_console_messages_to_client()
+void ZweipunktWebView::send_kept_console_messages_to_client()
 {
     auto number = m_console_message_count - m_console_messages.size();
     for (auto const& kept : m_console_messages) {
@@ -1807,7 +1807,7 @@ void EmacsWebView::send_kept_console_messages_to_client()
     m_console_messages_sent_to_client = m_console_message_count;
 }
 
-void EmacsWebView::handle_request_console(JsonObject const& object)
+void ZweipunktWebView::handle_request_console(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
     auto since = object.get_u64("since"sv);
@@ -1858,7 +1858,7 @@ void EmacsWebView::handle_request_console(JsonObject const& object)
     send(answer);
 }
 
-void EmacsWebView::set_owner(Optional<String> owner)
+void ZweipunktWebView::set_owner(Optional<String> owner)
 {
     m_owner = move(owner);
     if (m_owner.has_value()) {
@@ -1867,7 +1867,7 @@ void EmacsWebView::set_owner(Optional<String> owner)
     }
 }
 
-void EmacsWebView::prepare_page_for_navigable(WebContentPage& page)
+void ZweipunktWebView::prepare_page_for_navigable(WebContentPage& page)
 {
     ViewImplementation::prepare_page_for_navigable(page);
     // The bodies of the responses to the requests of a view with an owner are kept.
@@ -1883,14 +1883,14 @@ static size_t bytes_of(Vector<HTTP::Header> const& headers)
     return bytes;
 }
 
-size_t EmacsWebView::NetworkRequest::bytes() const
+size_t ZweipunktWebView::NetworkRequest::bytes() const
 {
     auto bytes_of_text = [](Optional<String> const& text) { return text.map([](auto const& text) { return text.byte_count(); }).value_or(0); };
     return method.byte_count() + url.byte_count() + page.byte_count() + bytes_of_text(initiator) + bytes_of_text(reason) + bytes_of_text(mime) + bytes_of_text(error)
         + bytes_of(request_headers) + bytes_of(response_headers) + request_body.size() + body.size();
 }
 
-void EmacsWebView::NetworkRequest::drop_content()
+void ZweipunktWebView::NetworkRequest::drop_content()
 {
     keeps_content = false;
     request_headers.clear();
@@ -1922,12 +1922,12 @@ static bool append_to_body(ByteBuffer& body, ReadonlyBytes bytes)
     return !body.try_append(kept).is_error() && kept.size() == bytes.size();
 }
 
-void EmacsWebView::did_start_network_request(u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const& headers, ReadonlyBytes body, Optional<String> const& initiator)
+void ZweipunktWebView::did_start_network_request(u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const& headers, ReadonlyBytes body, Optional<String> const& initiator)
 {
     NetworkRequest request;
-    request.method = EmacsProtocol::wire_text(method, 64);
+    request.method = ZweipunktProtocol::wire_text(method, 64);
     request.url = console_url(url);
-    request.initiator = initiator.map([](auto const& initiator) { return EmacsProtocol::wire_text(initiator, 64); });
+    request.initiator = initiator.map([](auto const& initiator) { return ZweipunktProtocol::wire_text(initiator, 64); });
     request.time = UnixDateTime::now();
     request.page = console_url(this->url());
     request.keeps_content = m_owner.has_value();
@@ -1944,7 +1944,7 @@ void EmacsWebView::did_start_network_request(u64 request_id, URL::URL const& url
     change_network_request(request_id, [](auto&) { });
 }
 
-void EmacsWebView::change_network_request(u64 request_id, Function<void(NetworkRequest&)> const& change)
+void ZweipunktWebView::change_network_request(u64 request_id, Function<void(NetworkRequest&)> const& change)
 {
     auto number = m_network_requests_under_way.get(request_id);
     auto request = number.has_value() ? m_network_requests.get(*number) : OptionalNone {};
@@ -1966,11 +1966,11 @@ void EmacsWebView::change_network_request(u64 request_id, Function<void(NetworkR
     }
 }
 
-void EmacsWebView::did_receive_network_response(u64 request_id, u32 status, Optional<String> const& reason, Vector<HTTP::Header> const& headers, Requests::CacheState cache_state)
+void ZweipunktWebView::did_receive_network_response(u64 request_id, u32 status, Optional<String> const& reason, Vector<HTTP::Header> const& headers, Requests::CacheState cache_state)
 {
     change_network_request(request_id, [&](NetworkRequest& request) {
         request.status = status;
-        request.reason = reason.map([](auto const& reason) { return EmacsProtocol::wire_text(reason, 256); });
+        request.reason = reason.map([](auto const& reason) { return ZweipunktProtocol::wire_text(reason, 256); });
         request.cache_state = cache_state;
         request.mime = {};
         for (auto const& header : headers) {
@@ -1978,7 +1978,7 @@ void EmacsWebView::did_receive_network_response(u64 request_id, u32 status, Opti
                 continue;
             auto type = header.value.view().find(';').map([&](auto end) { return header.value.substring_view(0, end); }).value_or(header.value).trim_whitespace();
             if (!type.is_empty())
-                request.mime = EmacsProtocol::wire_text(type, 128);
+                request.mime = ZweipunktProtocol::wire_text(type, 128);
         }
         // NB: The first bytes of the body can come before the headers.
         if (request.keeps_content)
@@ -1986,7 +1986,7 @@ void EmacsWebView::did_receive_network_response(u64 request_id, u32 status, Opti
     });
 }
 
-void EmacsWebView::did_receive_network_response_body(u64 request_id, ReadonlyBytes bytes)
+void ZweipunktWebView::did_receive_network_response_body(u64 request_id, ReadonlyBytes bytes)
 {
     change_network_request(request_id, [&](NetworkRequest& request) {
         if (request.keeps_content && !append_to_body(request.body, bytes))
@@ -1994,7 +1994,7 @@ void EmacsWebView::did_receive_network_response_body(u64 request_id, ReadonlyByt
     });
 }
 
-void EmacsWebView::did_end_network_request(u64 request_id, u64 size, Optional<Requests::NetworkError> const& error)
+void ZweipunktWebView::did_end_network_request(u64 request_id, u64 size, Optional<Requests::NetworkError> const& error)
 {
     change_network_request(request_id, [&](NetworkRequest& request) {
         request.is_over = true;
@@ -2025,14 +2025,14 @@ static JsonArray headers_for_wire(Vector<HTTP::Header> const& headers)
     JsonArray array;
     for (auto const& header : headers) {
         JsonArray pair;
-        pair.must_append(EmacsProtocol::wire_text(header.name, maximum_network_header_bytes));
-        pair.must_append(EmacsProtocol::wire_text(header.value, maximum_network_header_bytes));
+        pair.must_append(ZweipunktProtocol::wire_text(header.name, maximum_network_header_bytes));
+        pair.must_append(ZweipunktProtocol::wire_text(header.value, maximum_network_header_bytes));
         array.must_append(move(pair));
     }
     return array;
 }
 
-JsonObject EmacsWebView::network_request_entry(u64 number, NetworkRequest const& request, String const& url_of_view) const
+JsonObject ZweipunktWebView::network_request_entry(u64 number, NetworkRequest const& request, String const& url_of_view) const
 {
     JsonObject entry;
     entry.set("id"sv, number);
@@ -2060,7 +2060,7 @@ JsonObject EmacsWebView::network_request_entry(u64 number, NetworkRequest const&
     return entry;
 }
 
-void EmacsWebView::handle_request_network(JsonObject const& object)
+void ZweipunktWebView::handle_request_network(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
     auto id = object.get_u64("id"sv);
@@ -2137,20 +2137,20 @@ void EmacsWebView::handle_request_network(JsonObject const& object)
     send(answer);
 }
 
-void EmacsWebView::handle_request_source(JsonObject const& object)
+void ZweipunktWebView::handle_request_source(JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
-    auto timeout = EmacsProtocol::timeout_from(object);
+    auto timeout = ZweipunktProtocol::timeout_from(object);
     if (request.is_null() || timeout.is_error()) {
         send_error(request.is_null() ? "request_source needs a request"sv : timeout.error().string_literal(), request);
         return;
     }
     auto id = add_pending_request(PendingRequestKind::Source, move(request), timeout.value(), "the page gave no source"sv);
     if (id.has_value())
-        page().async_get_document_source(*id, EmacsProtocol::maximum_source_bytes);
+        page().async_get_document_source(*id, ZweipunktProtocol::maximum_source_bytes);
 }
 
-void EmacsWebView::did_get_document_source(WebContentPage& page, u64 request_id, bool failed, String const& source_or_message)
+void ZweipunktWebView::did_get_document_source(WebContentPage& page, u64 request_id, bool failed, String const& source_or_message)
 {
     auto pending = take_pending_request(PendingRequestKind::Source, page, request_id);
     if (!pending.has_value())
@@ -2163,14 +2163,14 @@ void EmacsWebView::did_get_document_source(WebContentPage& page, u64 request_id,
     source.set("request"sv, pending->request);
     source.set("text"sv, source_or_message);
     // NB: Control characters take six bytes each in JSON.
-    if (EmacsProtocol::encode_control_record(source).is_error()) {
+    if (ZweipunktProtocol::encode_control_record(source).is_error()) {
         send_error("the source is too long"sv, move(pending->request));
         return;
     }
     send(source);
 }
 
-void EmacsWebView::handle_screenshot(JsonObject const& object)
+void ZweipunktWebView::handle_screenshot(JsonObject const& object)
 {
     auto kind = object.get_string("kind"sv).value_or("visible"_string);
     if (kind == "element"sv) {
@@ -2201,7 +2201,7 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
     }
 
     // NB: A page that shows a dialog paints nothing.
-    if (EmacsServer::control_connection_of(screenshot.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
+    if (ZweipunktServer::control_connection_of(screenshot.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
         send_error(dialog_in_the_way, screenshot.request);
         return;
     }
@@ -2218,13 +2218,13 @@ void EmacsWebView::handle_screenshot(JsonObject const& object)
     page().async_take_document_screenshot(request_screenshot_of_page(), kind == "visible"sv);
 }
 
-void EmacsWebView::set_pending_screenshot(PendingScreenshot screenshot)
+void ZweipunktWebView::set_pending_screenshot(PendingScreenshot screenshot)
 {
     m_pending_screenshot = move(screenshot);
     update_visibility();
 }
 
-Optional<EmacsWebView::PendingScreenshot> EmacsWebView::take_pending_screenshot()
+Optional<ZweipunktWebView::PendingScreenshot> ZweipunktWebView::take_pending_screenshot()
 {
     // NB: A picture that still comes is not the one of the next screenshot.
     if (auto request_id = exchange(m_pending_screenshot_request_id, {}); request_id.has_value())
@@ -2234,20 +2234,20 @@ Optional<EmacsWebView::PendingScreenshot> EmacsWebView::take_pending_screenshot(
     return screenshot;
 }
 
-void EmacsWebView::fail_pending_screenshot(StringView text)
+void ZweipunktWebView::fail_pending_screenshot(StringView text)
 {
     if (auto screenshot = take_pending_screenshot(); screenshot.has_value())
         send_error(wire_formatted("cannot take a screenshot: {}", text), move(screenshot->request));
 }
 
-void EmacsWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
+void ZweipunktWebView::did_receive_screenshot(Badge<ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
 {
     did_take_screenshot(screenshot);
 }
 
-Compositing::ScreenshotRequestId EmacsWebView::request_screenshot_of(WebContentPage& page)
+Compositing::ScreenshotRequestId ZweipunktWebView::request_screenshot_of(WebContentPage& page)
 {
-    auto request_id = Application::the().request_screenshot(page, [weak_this = make_weak_ptr<EmacsWebView>()](Optional<Gfx::ShareableBitmap> screenshot) {
+    auto request_id = Application::the().request_screenshot(page, [weak_this = make_weak_ptr<ZweipunktWebView>()](Optional<Gfx::ShareableBitmap> screenshot) {
         if (!weak_this)
             return;
         weak_this->m_pending_screenshot_request_id.clear();
@@ -2257,7 +2257,7 @@ Compositing::ScreenshotRequestId EmacsWebView::request_screenshot_of(WebContentP
     return request_id;
 }
 
-void EmacsWebView::did_take_screenshot(Gfx::ShareableBitmap const& screenshot)
+void ZweipunktWebView::did_take_screenshot(Gfx::ShareableBitmap const& screenshot)
 {
     // NB: A crash or another page in the view ends the request before its answer.
     if (!m_pending_screenshot.has_value())
@@ -2271,7 +2271,7 @@ void EmacsWebView::did_take_screenshot(Gfx::ShareableBitmap const& screenshot)
     save_screenshot(pending, *screenshot.bitmap());
 }
 
-void EmacsWebView::save_screenshot(PendingScreenshot const& screenshot, Gfx::Bitmap const& bitmap)
+void ZweipunktWebView::save_screenshot(PendingScreenshot const& screenshot, Gfx::Bitmap const& bitmap)
 {
     auto save = [&]() -> ErrorOr<ByteString> {
         // NB: A backing store can be larger than the frame presented in it, and holds older frames outside of it. A page
@@ -2298,16 +2298,16 @@ void EmacsWebView::save_screenshot(PendingScreenshot const& screenshot, Gfx::Bit
 
 static constexpr auto hint_answer_timeout = AK::Duration::from_seconds(5);
 
-EmacsWebView::HintSession* EmacsWebView::hint_session_named_by(JsonObject const& object)
+ZweipunktWebView::HintSession* ZweipunktWebView::hint_session_named_by(JsonObject const& object)
 {
-    auto id = EmacsProtocol::hint_session_id(object.get("id"sv).value_or({}));
+    auto id = ZweipunktProtocol::hint_session_id(object.get("id"sv).value_or({}));
     if (!m_hint_session.has_value() || m_hint_session->id != id)
         return nullptr;
     return &*m_hint_session;
 }
 
 // The error names the session the refused message did, so that the client can end it.
-void EmacsWebView::send_hint_error(StringView text, JsonValue id)
+void ZweipunktWebView::send_hint_error(StringView text, JsonValue id)
 {
     auto error = message("error"sv);
     error.set("message"sv, wire_text(text));
@@ -2316,15 +2316,15 @@ void EmacsWebView::send_hint_error(StringView text, JsonValue id)
     send(error);
 }
 
-void EmacsWebView::handle_hints(JsonObject const& object)
+void ZweipunktWebView::handle_hints(JsonObject const& object)
 {
-    auto id = EmacsProtocol::hint_session_id(object.get("id"sv).value_or({}));
+    auto id = ZweipunktProtocol::hint_session_id(object.get("id"sv).value_or({}));
     if (!id.has_value()) {
         send_hint_error("hints needs an id that is a non-negative integer below 2^53"sv, echoed(object, "id"sv));
         return;
     }
     auto alphabet = object.get_string("alphabet"sv);
-    if (!alphabet.has_value() || !EmacsProtocol::is_valid_hint_alphabet(*alphabet)) {
+    if (!alphabet.has_value() || !ZweipunktProtocol::is_valid_hint_alphabet(*alphabet)) {
         send_hint_error("hints needs an alphabet of 2 to 36 distinct characters of a-z and 0-9"sv, echoed(object, "id"sv));
         return;
     }
@@ -2332,7 +2332,7 @@ void EmacsWebView::handle_hints(JsonObject const& object)
     end_hint_session(HintSessionEnd::Silently);
 
     auto serial = m_next_hint_session_serial++;
-    auto timeout = Core::Timer::create_single_shot(hint_answer_timeout, [weak_this = make_weak_ptr<EmacsWebView>(), serial] {
+    auto timeout = Core::Timer::create_single_shot(hint_answer_timeout, [weak_this = make_weak_ptr<ZweipunktWebView>(), serial] {
         if (!weak_this || !weak_this->m_hint_session.has_value() || weak_this->m_hint_session->serial != serial || weak_this->m_hint_session->listed)
             return;
         dbgln("zweipunkt: view {}: a page did not answer a hints request in time", weak_this->m_id);
@@ -2372,7 +2372,7 @@ void EmacsWebView::handle_hints(JsonObject const& object)
 // the frames of a process that has not answered by then add nothing.
 static constexpr auto hint_answer_grace = AK::Duration::from_milliseconds(500);
 
-void EmacsWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonValue const& result)
+void ZweipunktWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonValue const& result)
 {
     if (!m_hint_session.has_value() || m_hint_session->collection_request != request_id || m_hint_session->listed)
         return;
@@ -2383,7 +2383,7 @@ void EmacsWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonV
     session.pages_to_answer.remove(*index);
 
     auto host = session.pages.find_first_index_if([&](auto const& asked) { return asked.ptr() == &page; });
-    if (auto answer = EmacsProtocol::parse_hint_answer(result); answer.is_error())
+    if (auto answer = ZweipunktProtocol::parse_hint_answer(result); answer.is_error())
         dbgln("zweipunkt: view {}: a page answered a hints request with something unusable: {}", m_id, answer.error());
     else
         session.answers.append({ *host, answer.release_value() });
@@ -2394,7 +2394,7 @@ void EmacsWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonV
     }
     if (&page != traversable().page_hosting(traversable()).ptr() || session.grace)
         return;
-    session.grace = Core::Timer::create_single_shot(hint_answer_grace, [weak_this = make_weak_ptr<EmacsWebView>(), serial = session.serial] {
+    session.grace = Core::Timer::create_single_shot(hint_answer_grace, [weak_this = make_weak_ptr<ZweipunktWebView>(), serial = session.serial] {
         if (!weak_this || !weak_this->m_hint_session.has_value() || weak_this->m_hint_session->serial != serial || weak_this->m_hint_session->listed)
             return;
         dbgln("zweipunkt: view {}: listing hints without {} page(s) that did not answer", weak_this->m_id, weak_this->m_hint_session->pages_to_answer.size());
@@ -2404,7 +2404,7 @@ void EmacsWebView::did_collect_hints(WebContentPage& page, u64 request_id, JsonV
 }
 
 // What the processes found, as their documents and frames are in the tree the UI process knows.
-void EmacsWebView::list_hints()
+void ZweipunktWebView::list_hints()
 {
     auto& session = *m_hint_session;
     // NB: The timers may be the ones whose callback this is.
@@ -2415,11 +2415,11 @@ void EmacsWebView::list_hints()
         }
     }
 
-    Vector<EmacsProtocol::HintNavigable> navigables;
+    Vector<ZweipunktProtocol::HintNavigable> navigables;
     Function<void(CanonicalNavigable const&, Optional<size_t>)> describe = [&](CanonicalNavigable const& navigable, Optional<size_t> parent) {
         auto host_page = traversable().page_hosting(navigable);
         auto host = session.pages.find_first_index_if([&](auto const& page) { return page.ptr() == host_page.ptr(); });
-        EmacsProtocol::HintNavigable described;
+        ZweipunktProtocol::HintNavigable described;
         described.id = navigable.id();
         described.parent = parent;
         described.host = host.value_or(NumericLimits<size_t>::max());
@@ -2433,8 +2433,8 @@ void EmacsWebView::list_hints()
     };
     describe(traversable(), {});
 
-    auto list = EmacsProtocol::merge_hint_answers(session.answers, navigables, viewport_size().to_type<int>(), m_device_pixel_ratio * zoom_level());
-    session.labels = EmacsProtocol::hint_labels(session.alphabet, list.items.size());
+    auto list = ZweipunktProtocol::merge_hint_answers(session.answers, navigables, viewport_size().to_type<int>(), m_device_pixel_ratio * zoom_level());
+    session.labels = ZweipunktProtocol::hint_labels(session.alphabet, list.items.size());
 
     JsonArray items;
     HashMap<WebContentPage*, JsonArray> labels_by_page;
@@ -2444,7 +2444,7 @@ void EmacsWebView::list_hints()
         JsonObject object;
         object.set("index"sv, static_cast<u64>(index));
         object.set("label"sv, session.labels[index]);
-        object.set("kind"sv, EmacsProtocol::hint_kind_name(listed.item.kind));
+        object.set("kind"sv, ZweipunktProtocol::hint_kind_name(listed.item.kind));
         object.set("text"sv, listed.item.text);
         object.set("url"sv, string_or_null(listed.item.url));
         object.set("x"sv, listed.item.x);
@@ -2476,7 +2476,7 @@ void EmacsWebView::list_hints()
     }
 }
 
-void EmacsWebView::send_hints_list(JsonArray items, bool truncated)
+void ZweipunktWebView::send_hints_list(JsonArray items, bool truncated)
 {
     auto list = message("hints_list"sv);
     list.set("id"sv, m_hint_session->id);
@@ -2485,7 +2485,7 @@ void EmacsWebView::send_hints_list(JsonArray items, bool truncated)
     send(list);
 }
 
-void EmacsWebView::handle_hints_narrow(JsonObject const& object)
+void ZweipunktWebView::handle_hints_narrow(JsonObject const& object)
 {
     auto* session = hint_session_named_by(object);
     if (!session) {
@@ -2494,10 +2494,10 @@ void EmacsWebView::handle_hints_narrow(JsonObject const& object)
     }
     // NB: Until the processes have answered, the labels are at most as long as those of the most items there can be.
     auto label_length = session->labels.is_empty()
-        ? EmacsProtocol::hint_label_length(session->alphabet.bytes().size(), EmacsProtocol::maximum_hint_count)
+        ? ZweipunktProtocol::hint_label_length(session->alphabet.bytes().size(), ZweipunktProtocol::maximum_hint_count)
         : session->labels.first().bytes().size();
     auto prefix = object.get_string("prefix"sv);
-    if (!prefix.has_value() || !EmacsProtocol::is_valid_hint_prefix(*prefix, session->alphabet, label_length)) {
+    if (!prefix.has_value() || !ZweipunktProtocol::is_valid_hint_prefix(*prefix, session->alphabet, label_length)) {
         send_hint_error("hints_narrow needs a prefix of characters of the alphabet, no longer than the labels"sv, echoed(object, "id"sv));
         return;
     }
@@ -2513,7 +2513,7 @@ void EmacsWebView::handle_hints_narrow(JsonObject const& object)
     }
 }
 
-void EmacsWebView::handle_hints_end(JsonObject const& object)
+void ZweipunktWebView::handle_hints_end(JsonObject const& object)
 {
     auto* session = hint_session_named_by(object);
     if (!session) {
@@ -2523,11 +2523,11 @@ void EmacsWebView::handle_hints_end(JsonObject const& object)
 
     Optional<size_t> index;
     if (session->listed)
-        index = EmacsProtocol::hint_activation_index(object.get("activate"sv).value_or({}), session->targets.size());
+        index = ZweipunktProtocol::hint_activation_index(object.get("activate"sv).value_or({}), session->targets.size());
     end_hint_session(HintSessionEnd::Silently, index);
 }
 
-void EmacsWebView::end_hint_session(HintSessionEnd how, Optional<size_t> activate)
+void ZweipunktWebView::end_hint_session(HintSessionEnd how, Optional<size_t> activate)
 {
     if (!m_hint_session.has_value())
         return;
@@ -2563,7 +2563,7 @@ void EmacsWebView::end_hint_session(HintSessionEnd how, Optional<size_t> activat
     }
 }
 
-void EmacsWebView::did_prepare_hint_activation(WebContentPage& page, u64 request_id, JsonValue const& result)
+void ZweipunktWebView::did_prepare_hint_activation(WebContentPage& page, u64 request_id, JsonValue const& result)
 {
     // NB: Only the process that was asked answers, and only once.
     auto activation_entry = m_hint_activations.get(request_id);
@@ -2603,7 +2603,7 @@ void EmacsWebView::did_prepare_hint_activation(WebContentPage& page, u64 request
     m_hint_clicks.set(request_id, move(click));
 }
 
-Optional<EmacsWebView::PreparedClick> EmacsWebView::prepared_click(WebContentPage& page, JsonObject const& answer, Web::UniqueNodeID element) const
+Optional<ZweipunktWebView::PreparedClick> ZweipunktWebView::prepared_click(WebContentPage& page, JsonObject const& answer, Web::UniqueNodeID element) const
 {
     auto x = number(answer, "x"sv);
     auto y = number(answer, "y"sv);
@@ -2613,7 +2613,7 @@ Optional<EmacsWebView::PreparedClick> EmacsWebView::prepared_click(WebContentPag
     // The local root the point is in must be one the process hosts.
     CanonicalNavigable const* root = &traversable();
     if (auto name = answer.get_string("navigable"sv); name.has_value()) {
-        auto id = EmacsProtocol::hint_navigable_from_name(*name);
+        auto id = ZweipunktProtocol::hint_navigable_from_name(*name);
         auto navigable = id.has_value() ? traversable().find(*id) : OptionalNone {};
         if (!navigable.has_value() || !navigable->has_remote_host())
             return {};
@@ -2650,7 +2650,7 @@ Optional<EmacsWebView::PreparedClick> EmacsWebView::prepared_click(WebContentPag
     return click;
 }
 
-void EmacsWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u64> event_ids)> const& guard)
+void ZweipunktWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u64> event_ids)> const& guard)
 {
     auto first_id = next_input_event_id();
     guard({ first_id, first_id + 1, first_id + 2 });
@@ -2669,7 +2669,7 @@ void EmacsWebView::click_guarded(Gfx::IntPoint position, Function<void(Vector<u6
 static constexpr auto element_retry_interval = AK::Duration::from_milliseconds(100);
 static constexpr auto input_retry_interval = AK::Duration::from_milliseconds(5);
 
-void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_id, bool clicked)
+void ZweipunktWebView::did_finish_hint_activation(WebContentPage& page, u64 request_id, bool clicked)
 {
     // NB: The processes guarding the click of an element say how it ended, as they do for a hint: the one that has the
     //     element that it was clicked, and any of them that the click missed. A process that let the press through
@@ -2759,14 +2759,14 @@ static StringView what_was_done(auto const& element)
     return "the page has the answer"sv;
 }
 
-void EmacsWebView::handle_element_request(StringView type, JsonObject const& object)
+void ZweipunktWebView::handle_element_request(StringView type, JsonObject const& object)
 {
     auto request = echoed(object, "request"sv);
     if (request.is_null()) {
         send_error(wire_formatted("{} needs a request", type));
         return;
     }
-    auto element = EmacsProtocol::element_request_from(type, object);
+    auto element = ZweipunktProtocol::element_request_from(type, object);
     if (element.is_error()) {
         send_error(element.error().string_literal(), move(request));
         return;
@@ -2780,14 +2780,14 @@ void EmacsWebView::handle_element_request(StringView type, JsonObject const& obj
     ask_about_element(add_element_request(move(request), type, element.release_value(), move(path)));
 }
 
-u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsProtocol::ElementRequest element, Optional<ByteString> path)
+u64 ZweipunktWebView::add_element_request(JsonValue request, StringView type, ZweipunktProtocol::ElementRequest element, Optional<ByteString> path)
 {
     auto id = m_server.next_request_id();
-    auto timeout = Core::Timer::create_single_shot(element.timeout, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
+    auto timeout = Core::Timer::create_single_shot(element.timeout, [weak_this = make_weak_ptr<ZweipunktWebView>(), id] {
         if (weak_this)
             weak_this->element_request_timed_out(id);
     });
-    auto retry = Core::Timer::create_single_shot(element_retry_interval, [weak_this = make_weak_ptr<EmacsWebView>(), id] {
+    auto retry = Core::Timer::create_single_shot(element_retry_interval, [weak_this = make_weak_ptr<ZweipunktWebView>(), id] {
         if (weak_this)
             weak_this->retry_element_request(id);
     });
@@ -2816,7 +2816,7 @@ u64 EmacsWebView::add_element_request(JsonValue request, StringView type, EmacsP
 // whether it may be left, which is before the view is told that it loads, and so are a reload and a step through the
 // history while their steps wait or run. With loads_before, the load of a document that was one of that many is none;
 // a navigation that has yet to commit and the steps count all the same.
-bool EmacsWebView::load_is_under_way(Optional<u64> loads_before) const
+bool ZweipunktWebView::load_is_under_way(Optional<u64> loads_before) const
 {
     if (has_traversable() && (traversable().has_uncommitted_navigation() || traversable().has_history_steps()))
         return true;
@@ -2830,7 +2830,7 @@ static constexpr auto request_settle_time = AK::Duration::from_milliseconds(100)
 
 // Whether a document that has handled the input is at what that made it ask of the network, as a script that fetches
 // the next page and shows it without a load.
-bool EmacsWebView::awaits_requests(ElementRequest& element)
+bool ZweipunktWebView::awaits_requests(ElementRequest& element)
 {
     if (m_network_request_count == *element.requests_before)
         return false;
@@ -2861,14 +2861,14 @@ static bool is_being_filled(auto const& element)
 }
 
 // The name of a download that the answer waits for, which one to a control connection does.
-Optional<String> EmacsWebView::download_under_way(ElementRequest const& element) const
+Optional<String> ZweipunktWebView::download_under_way(ElementRequest const& element) const
 {
-    if (!EmacsServer::control_connection_of(element.request).has_value())
+    if (!ZweipunktServer::control_connection_of(element.request).has_value())
         return {};
     return m_server.download_under_way(element.downloads.span());
 }
 
-Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
+Optional<u64> ZweipunktWebView::dialog_that_holds_the_page_up() const
 {
     if (MonotonicTime::now() - m_dialog_opened_at < dialog_answer_grace)
         return {};
@@ -2881,20 +2881,20 @@ Optional<u64> EmacsWebView::dialog_that_holds_the_page_up() const
 
 // A control connection is told of the dialog, which it can answer, where the client's request waits for the user. The
 // page runs no script and paints nothing for a screenshot until then.
-void EmacsWebView::fail_requests_that_a_dialog_holds_up()
+void ZweipunktWebView::fail_requests_that_a_dialog_holds_up()
 {
     if (!dialog_that_holds_the_page_up().has_value())
         return;
     Vector<u64> held_up;
     for (auto const& [id, pending] : m_pending_requests) {
-        if (pending.kind == PendingRequestKind::Eval && EmacsServer::control_connection_of(pending.request).has_value())
+        if (pending.kind == PendingRequestKind::Eval && ZweipunktServer::control_connection_of(pending.request).has_value())
             held_up.append(id);
     }
     for (auto id : held_up) {
         if (auto pending = m_pending_requests.take(id); pending.has_value())
             send_error(dialog_in_the_way, move(pending->request));
     }
-    if (m_pending_screenshot.has_value() && EmacsServer::control_connection_of(m_pending_screenshot->request).has_value()) {
+    if (m_pending_screenshot.has_value() && ZweipunktServer::control_connection_of(m_pending_screenshot->request).has_value()) {
         if (auto screenshot = take_pending_screenshot(); screenshot.has_value())
             send_error(dialog_in_the_way, move(screenshot->request));
     }
@@ -2902,7 +2902,7 @@ void EmacsWebView::fail_requests_that_a_dialog_holds_up()
     // does not answer until the dialog is closed.
     Vector<u64> asked;
     for (auto const& [id, element] : m_element_requests) {
-        if (element.question != 0 && !element.outline.has_value() && !has_acted_on_the_page(element) && EmacsServer::control_connection_of(element.request).has_value())
+        if (element.question != 0 && !element.outline.has_value() && !has_acted_on_the_page(element) && ZweipunktServer::control_connection_of(element.request).has_value())
             asked.append(id);
     }
     for (auto id : asked) {
@@ -2917,7 +2917,7 @@ void EmacsWebView::fail_requests_that_a_dialog_holds_up()
     }
 }
 
-void EmacsWebView::ask_about_element(u64 id)
+void ZweipunktWebView::ask_about_element(u64 id)
 {
     auto found = m_element_requests.find(id);
     if (found == m_element_requests.end() || !page().is_open())
@@ -2965,7 +2965,7 @@ void EmacsWebView::ask_about_element(u64 id)
         // NB: A dialog holds no download up.
         if (auto dialog = dialog_that_holds_the_page_up(); dialog.has_value() && (waits_for_input || waits_for_load || waits_for_requests)) {
             if (is_wait_for_load) {
-                auto is_for_control_connection = EmacsServer::control_connection_of(element.request).has_value();
+                auto is_for_control_connection = ZweipunktServer::control_connection_of(element.request).has_value();
                 finish_element_request(id, is_for_control_connection ? MUST(String::from_utf8(dialog_in_the_way)) : "a dialog holds the page up"_string);
                 return;
             }
@@ -3008,7 +3008,7 @@ void EmacsWebView::ask_about_element(u64 id)
     ask_next_page_about_element(id);
 }
 
-Vector<NonnullRefPtr<WebContentPage>> EmacsWebView::pages_with_documents() const
+Vector<NonnullRefPtr<WebContentPage>> ZweipunktWebView::pages_with_documents() const
 {
     Vector<NonnullRefPtr<WebContentPage>> pages;
     pages.append(page());
@@ -3021,7 +3021,7 @@ Vector<NonnullRefPtr<WebContentPage>> EmacsWebView::pages_with_documents() const
     return pages;
 }
 
-void EmacsWebView::retry_element_request(u64 id)
+void ZweipunktWebView::retry_element_request(u64 id)
 {
     auto found = m_element_requests.find(id);
     if (found == m_element_requests.end())
@@ -3044,7 +3044,7 @@ static constexpr auto frame_page_grace = AK::Duration::from_milliseconds(500);
 static constexpr u64 refs_for_an_outline = 1'000'000;
 static constexpr u64 refs_for_a_cover = 1;
 
-void EmacsWebView::ask_next_page_about_element(u64 id)
+void ZweipunktWebView::ask_next_page_about_element(u64 id)
 {
     auto& element = m_element_requests.find(id)->value;
     element.question = m_server.next_request_id();
@@ -3072,7 +3072,7 @@ void EmacsWebView::ask_next_page_about_element(u64 id)
     act_on_element_of(element, asked);
 }
 
-void EmacsWebView::act_on_element_of(ElementRequest& element, WebContentPage& asked)
+void ZweipunktWebView::act_on_element_of(ElementRequest& element, WebContentPage& asked)
 {
     auto selector = element.selector.map([](auto const& selector) { return Utf16String::from_utf8(selector); });
     auto action = element.type;
@@ -3095,7 +3095,7 @@ void EmacsWebView::act_on_element_of(ElementRequest& element, WebContentPage& as
     asked.async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, move(text), {}, hidden_frames_of(element, asked), first_new_ref);
 }
 
-Vector<Web::HTML::CrossProcessId> EmacsWebView::hidden_frames_of(ElementRequest const& element, WebContentPage const& page) const
+Vector<Web::HTML::CrossProcessId> ZweipunktWebView::hidden_frames_of(ElementRequest const& element, WebContentPage const& page) const
 {
     Vector<Web::HTML::CrossProcessId> hidden;
     if (element.hidden_frames.is_empty())
@@ -3114,12 +3114,12 @@ Vector<Web::HTML::CrossProcessId> EmacsWebView::hidden_frames_of(ElementRequest 
     return hidden;
 }
 
-bool EmacsWebView::hosts_a_document(WebContentPage const& page) const
+bool ZweipunktWebView::hosts_a_document(WebContentPage const& page) const
 {
     return any_of(pages_with_documents(), [&](auto const& hosting) { return hosting.ptr() == &page; });
 }
 
-void EmacsWebView::show_next_frame(u64 id)
+void ZweipunktWebView::show_next_frame(u64 id)
 {
     auto& element = m_element_requests.find(id)->value;
     while (!element.frames_to_show.is_empty()) {
@@ -3143,21 +3143,21 @@ void EmacsWebView::show_next_frame(u64 id)
     ask_next_page_about_element(id);
 }
 
-u64 EmacsWebView::keep_refs_for_answer(ElementRequest& element, u64 count)
+u64 ZweipunktWebView::keep_refs_for_answer(ElementRequest& element, u64 count)
 {
     element.kept_refs = ElementRequest::RunOfRefs { m_next_ref, count };
     m_next_ref += count;
     return element.kept_refs->first;
 }
 
-void EmacsWebView::did_give_refs(ElementRequest::RunOfRefs kept, u64 next_ref)
+void ZweipunktWebView::did_give_refs(ElementRequest::RunOfRefs kept, u64 next_ref)
 {
     if (m_next_ref == kept.first + kept.count)
         m_next_ref = kept.first;
     m_next_ref = max(m_next_ref, min(next_ref, kept.first + kept.count));
 }
 
-void EmacsWebView::ask_for_next_frame_of_outline(u64 id)
+void ZweipunktWebView::ask_for_next_frame_of_outline(u64 id)
 {
     auto& element = m_element_requests.find(id)->value;
     auto& outline = *element.outline;
@@ -3184,11 +3184,11 @@ void EmacsWebView::ask_for_next_frame_of_outline(u64 id)
     finish_outline(id);
 }
 
-void EmacsWebView::finish_outline(u64 id)
+void ZweipunktWebView::finish_outline(u64 id)
 {
     auto const& element = m_element_requests.find(id)->value;
-    auto outline = EmacsProtocol::assemble_outline(element.outline->parts);
-    auto piece = EmacsProtocol::piece_of_outline(outline, element.offset, element.limit);
+    auto outline = ZweipunktProtocol::assemble_outline(element.outline->parts);
+    auto piece = ZweipunktProtocol::piece_of_outline(outline, element.offset, element.limit);
     auto snapshot = message("snapshot"sv);
     snapshot.set("text"sv, MUST(String::from_utf8(piece.text)));
     snapshot.set("total"sv, static_cast<u64>(outline.bytes().size()));
@@ -3199,7 +3199,7 @@ void EmacsWebView::finish_outline(u64 id)
     finish_element_request(id, {}, {}, move(snapshot));
 }
 
-String EmacsWebView::element_error(ElementRequest const& element, StringView obstacle)
+String ZweipunktWebView::element_error(ElementRequest const& element, StringView obstacle)
 {
     auto selector = element.selector.value_or({});
     // The element, as the message names it.
@@ -3240,7 +3240,7 @@ String EmacsWebView::element_error(ElementRequest const& element, StringView obs
     return "the page gave an answer that cannot be used"_string;
 }
 
-void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonValue const& result, bool in_time)
+void ZweipunktWebView::did_act_on_element(WebContentPage& page, u64 question, JsonValue const& result, bool in_time)
 {
     // NB: Only the page that was asked answers, and an answer can come after the time is over.
     Optional<u64> id;
@@ -3268,7 +3268,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         }
         if (auto hidden = answer ? answer->get_array("hidden"sv) : Optional<JsonArray const&> {}; hidden.has_value()) {
             hidden->for_each([&](JsonValue const& name) {
-                auto id_of_frame = name.is_string() ? EmacsProtocol::hint_navigable_from_name(name.as_string()) : Optional<Web::HTML::CrossProcessId> {};
+                auto id_of_frame = name.is_string() ? ZweipunktProtocol::hint_navigable_from_name(name.as_string()) : Optional<Web::HTML::CrossProcessId> {};
                 auto frame = id_of_frame.has_value() ? traversable().find(*id_of_frame) : OptionalNone {};
                 if (frame.has_value() && frame->parent() && traversable().page_hosting(*frame->parent()).ptr() == &page)
                     element.hidden_frames.set(*id_of_frame);
@@ -3287,7 +3287,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     // frame one line.
     if (element.outline.has_value()) {
         auto& outline = *element.outline;
-        if (auto part = status == "outline"sv ? EmacsProtocol::parse_outline_answer(*answer) : Error::from_string_literal("no outline"); !part.is_error()) {
+        if (auto part = status == "outline"sv ? ZweipunktProtocol::parse_outline_answer(*answer) : Error::from_string_literal("no outline"); !part.is_error()) {
             outline.parts[outline.part].frames[outline.frame].part = outline.parts.size();
             outline.parts.append(move(part.value().part));
             outline.hosts.append(page);
@@ -3343,7 +3343,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     // out of the view of a document around it. So the pages around the frame scroll it into view and tell where it is,
     // and the page is asked again.
     if (status.is_one_of("click"sv, "covered"sv) && !element.has_shown_frames) {
-        auto root = answer->get_string("navigable"sv).map([](auto const& name) { return EmacsProtocol::hint_navigable_from_name(name); }).value_or({});
+        auto root = answer->get_string("navigable"sv).map([](auto const& name) { return ZweipunktProtocol::hint_navigable_from_name(name); }).value_or({});
         auto navigable = root.has_value() ? traversable().find(*root) : OptionalNone {};
         if (navigable.has_value() && navigable->has_remote_host() && traversable().page_hosting(*navigable).ptr() == &page) {
             for (auto const* shown = &*navigable; shown->parent(); shown = shown->parent()) {
@@ -3376,7 +3376,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     if (types_the_text || (status == "done"sv && element.type == "press"sv)) {
         element.loads_before = m_loads_begun;
         element.requests_before = m_network_request_count;
-        auto press = [&](EmacsProtocol::Key const& key, Web::UIEvents::KeyModifier modifiers) {
+        auto press = [&](ZweipunktProtocol::Key const& key, Web::UIEvents::KeyModifier modifiers) {
             enqueue_input_event(key_event(Web::KeyEvent::Type::KeyDown, key.code, key.code_point, modifiers));
             enqueue_input_event(key_event(Web::KeyEvent::Type::KeyUp, key.code, key.code_point, modifiers));
         };
@@ -3393,7 +3393,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         return;
     }
     if (status.is_one_of("missing"sv, "hidden"sv, "silent"sv, "disabled"sv, "read_only"sv, "covered"sv, "dialog"sv, "paused"sv)) {
-        if (status == "dialog"sv && EmacsServer::control_connection_of(element.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
+        if (status == "dialog"sv && ZweipunktServer::control_connection_of(element.request).has_value() && dialog_that_holds_the_page_up().has_value()) {
             finish_element_request(*id, MUST(String::from_utf8(dialog_in_the_way)));
             return;
         }
@@ -3408,7 +3408,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     }
 
     if (status == "outline"sv && element.type == "request_snapshot"sv) {
-        if (auto part = EmacsProtocol::parse_outline_answer(*answer); !part.is_error()) {
+        if (auto part = ZweipunktProtocol::parse_outline_answer(*answer); !part.is_error()) {
             element.outline = ElementRequest::Outline { {}, {}, {}, 0, 0, answer->get_string("covered_by"sv).copy() };
             element.outline->parts.append(move(part.value().part));
             element.outline->hosts.append(page);
@@ -3457,7 +3457,7 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
     finish_element_request(*id, "the page gave an answer that cannot be used"_string);
 }
 
-void EmacsWebView::element_request_timed_out(u64 id)
+void ZweipunktWebView::element_request_timed_out(u64 id)
 {
     auto found = m_element_requests.find(id);
     if (found == m_element_requests.end())
@@ -3506,7 +3506,7 @@ void EmacsWebView::element_request_timed_out(u64 id)
     finish_element_request(id, move(error));
 }
 
-void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Optional<u16> status, Optional<JsonObject> answer)
+void ZweipunktWebView::finish_element_request(u64 id, Optional<String> error, Optional<u16> status, Optional<JsonObject> answer)
 {
     auto element = m_element_requests.take(id);
     if (!element.has_value())
@@ -3534,7 +3534,7 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Option
     send(done);
 }
 
-void EmacsWebView::did_open_view(u32 view)
+void ZweipunktWebView::did_open_view(u32 view)
 {
     for (auto& [id, element] : m_element_requests) {
         if (has_acted_on_the_page(element) || is_being_filled(element))
@@ -3542,7 +3542,7 @@ void EmacsWebView::did_open_view(u32 view)
     }
 }
 
-void EmacsWebView::did_begin_download(u64 download)
+void ZweipunktWebView::did_begin_download(u64 download)
 {
     for (auto& [id, element] : m_element_requests) {
         if (has_acted_on_the_page(element) || is_being_filled(element) || element.type == "wait_for_load"sv)
@@ -3550,7 +3550,7 @@ void EmacsWebView::did_begin_download(u64 download)
     }
 }
 
-void EmacsWebView::did_refuse_window(String reason)
+void ZweipunktWebView::did_refuse_window(String reason)
 {
     for (auto& [id, element] : m_element_requests) {
         if (has_acted_on_the_page(element) || is_being_filled(element))
@@ -3558,7 +3558,7 @@ void EmacsWebView::did_refuse_window(String reason)
     }
 }
 
-void EmacsWebView::fail_element_requests(StringView text)
+void ZweipunktWebView::fail_element_requests(StringView text)
 {
     auto requests = move(m_element_requests);
     for (auto& [id, element] : requests) {
@@ -3570,7 +3570,7 @@ void EmacsWebView::fail_element_requests(StringView text)
 
 static constexpr Array request_type_names = { "dialog"sv, "select"sv, "file_picker"sv, "color_picker"sv, "date_picker"sv, "permission"sv, "external_url"sv };
 
-Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
+Optional<u64> ZweipunktWebView::open_request(RequestKind kind, JsonObject request)
 {
     auto type = request_type_names[to_underlying(kind)];
 
@@ -3580,7 +3580,7 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
     request.set("id"sv, id);
 
     // What the client cannot be asked, the page is not left waiting for.
-    if (EmacsProtocol::encode_control_record(request).is_error()) {
+    if (ZweipunktProtocol::encode_control_record(request).is_error()) {
         dbgln("zweipunkt: view {}: a {} request does not fit a record", m_id, type);
         send_error(wire_formatted("a {} request of the page does not fit a record", type));
         return {};
@@ -3594,7 +3594,7 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
         m_dialog_opened_at = MonotonicTime::now();
         if (!m_dialog_grace_timer) {
             // NB: The margin makes the dialog hold the page up when the timer fires.
-            m_dialog_grace_timer = Core::Timer::create_single_shot(dialog_answer_grace + AK::Duration::from_milliseconds(20), [weak_this = make_weak_ptr<EmacsWebView>()] {
+            m_dialog_grace_timer = Core::Timer::create_single_shot(dialog_answer_grace + AK::Duration::from_milliseconds(20), [weak_this = make_weak_ptr<ZweipunktWebView>()] {
                 if (weak_this)
                     weak_this->fail_requests_that_a_dialog_holds_up();
             });
@@ -3604,7 +3604,7 @@ Optional<u64> EmacsWebView::open_request(RequestKind kind, JsonObject request)
     return id;
 }
 
-bool EmacsWebView::open_dialog(Web::PendingDialog dialog, JsonObject request)
+bool ZweipunktWebView::open_dialog(Web::PendingDialog dialog, JsonObject request)
 {
     withdraw_requests(RequestKind::Dialog);
 
@@ -3619,7 +3619,7 @@ bool EmacsWebView::open_dialog(Web::PendingDialog dialog, JsonObject request)
     return true;
 }
 
-void EmacsWebView::close_pending_dialog(bool accepted, Optional<Utf16String> prompt_response)
+void ZweipunktWebView::close_pending_dialog(bool accepted, Optional<Utf16String> prompt_response)
 {
     m_dialog_request_id.clear();
     m_pending_prompt_text.clear();
@@ -3641,14 +3641,14 @@ void EmacsWebView::close_pending_dialog(bool accepted, Optional<Utf16String> pro
 
 // A dialog is for whoever can answer it. What else the page of a view with an owner asks came of what a program did
 // there, so the client is asked only while it shows the view.
-bool EmacsWebView::asks_client(RequestKind kind) const
+bool ZweipunktWebView::asks_client(RequestKind kind) const
 {
     return kind == RequestKind::Dialog || !m_owner.has_value() || is_visible_to_client();
 }
 
 // Sends the client what the page asks and the client has yet to be asked: all of it when the client connects, and
 // what was left out for a view that it did not show when it shows the view.
-void EmacsWebView::ask_client_what_is_open()
+void ZweipunktWebView::ask_client_what_is_open()
 {
     if (!m_client_knows_view)
         return;
@@ -3664,12 +3664,12 @@ void EmacsWebView::ask_client_what_is_open()
 
 // Takes what the page asked for the answer to it. A control connection is told of an answer that names no request
 // or no time to wait, which leaves the request open, and after its answer the client stops asking its user.
-Optional<EmacsWebView::OpenRequest> EmacsWebView::take_request(RequestKind kind, JsonObject const& answer)
+Optional<ZweipunktWebView::OpenRequest> ZweipunktWebView::take_request(RequestKind kind, JsonObject const& answer)
 {
     auto answer_to = echoed(answer, "request"sv);
-    auto is_from_control_connection = EmacsServer::control_connection_of(answer_to).has_value();
+    auto is_from_control_connection = ZweipunktServer::control_connection_of(answer_to).has_value();
     if (is_from_control_connection) {
-        if (auto wait = EmacsProtocol::element_request_from("dialog_closed"sv, answer); wait.is_error()) {
+        if (auto wait = ZweipunktProtocol::element_request_from("dialog_closed"sv, answer); wait.is_error()) {
             send_error(wait.error().string_literal(), move(answer_to));
             return {};
         }
@@ -3693,13 +3693,13 @@ Optional<EmacsWebView::OpenRequest> EmacsWebView::take_request(RequestKind kind,
 
 // Answers the control connection whose message answered what the page asked, once the page has taken the answer and
 // has loaded what that led to.
-void EmacsWebView::confirm_answer(StringView type, JsonObject const& object)
+void ZweipunktWebView::confirm_answer(StringView type, JsonObject const& object)
 {
     auto answer_to = echoed(object, "request"sv);
-    if (!EmacsServer::control_connection_of(answer_to).has_value())
+    if (!ZweipunktServer::control_connection_of(answer_to).has_value())
         return;
     // NB: take_request() has looked at the time to wait.
-    auto id = add_element_request(move(answer_to), type, MUST(EmacsProtocol::element_request_from("dialog_closed"sv, object)), {});
+    auto id = add_element_request(move(answer_to), type, MUST(ZweipunktProtocol::element_request_from("dialog_closed"sv, object)), {});
     // A page that has crashed runs nothing, and what it asked for the view is answered all the same.
     if (!page().is_open()) {
         finish_element_request(id, {});
@@ -3715,7 +3715,7 @@ void EmacsWebView::confirm_answer(StringView type, JsonObject const& object)
 
 // The request is over without an answer: the client is told to stop asking, and whoever waited for the answer is
 // forgotten.
-void EmacsWebView::withdraw_request(OpenRequest const& request)
+void ZweipunktWebView::withdraw_request(OpenRequest const& request)
 {
     if (m_dialog_request_id == request.id) {
         m_dialog_request_id.clear();
@@ -3734,7 +3734,7 @@ void EmacsWebView::withdraw_request(OpenRequest const& request)
 }
 
 // The page asks one thing of a kind at a time, so a request the client never answered is over once another comes.
-void EmacsWebView::withdraw_requests(RequestKind kind)
+void ZweipunktWebView::withdraw_requests(RequestKind kind)
 {
     for (size_t index = 0; index < m_open_requests.size();) {
         if (m_open_requests[index].kind == kind)
@@ -3746,7 +3746,7 @@ void EmacsWebView::withdraw_requests(RequestKind kind)
 
 // Tells the page that nothing was chosen from the list or the picker that it has open. Until then it opens no other,
 // also not for the document that it shows next.
-void EmacsWebView::close_pickers_of_page()
+void ZweipunktWebView::close_pickers_of_page()
 {
     for (auto const& request : m_open_requests) {
         if (request.kind == RequestKind::Select && m_select_dropdown_request_id.has_value())
@@ -3761,22 +3761,22 @@ void EmacsWebView::close_pickers_of_page()
 }
 
 // Withdraws what a document asked. Permissions and external URLs are asked for the view, which ends those itself.
-void EmacsWebView::withdraw_page_requests()
+void ZweipunktWebView::withdraw_page_requests()
 {
     for (auto kind : { RequestKind::Dialog, RequestKind::Select, RequestKind::FilePicker, RequestKind::ColorPicker, RequestKind::DatePicker })
         withdraw_requests(kind);
 }
 
-void EmacsWebView::handle_dialog_closed(JsonObject const& object)
+void ZweipunktWebView::handle_dialog_closed(JsonObject const& object)
 {
     auto request = take_request(RequestKind::Dialog, object);
     if (!request.has_value())
         return;
     auto answer_to = echoed(object, "request"sv);
     // The answer to a control connection waits as that of a click does, for the time the message names.
-    Optional<EmacsProtocol::ElementRequest> wait;
-    if (EmacsServer::control_connection_of(answer_to).has_value())
-        wait = MUST(EmacsProtocol::element_request_from("dialog_closed"sv, object));
+    Optional<ZweipunktProtocol::ElementRequest> wait;
+    if (ZweipunktServer::control_connection_of(answer_to).has_value())
+        wait = MUST(ZweipunktProtocol::element_request_from("dialog_closed"sv, object));
 
     Optional<HeldUpWait> held_up;
     if (wait.has_value() && m_held_up_wait.has_value() && m_held_up_wait->dialog == request->id)
@@ -3825,7 +3825,7 @@ void EmacsWebView::handle_dialog_closed(JsonObject const& object)
     ask_about_element(id);
 }
 
-void EmacsWebView::handle_select_closed(JsonObject const& object)
+void ZweipunktWebView::handle_select_closed(JsonObject const& object)
 {
     if (!take_request(RequestKind::Select, object).has_value())
         return;
@@ -3834,7 +3834,7 @@ void EmacsWebView::handle_select_closed(JsonObject const& object)
     confirm_answer("select_closed"sv, object);
 }
 
-void EmacsWebView::handle_file_picker_closed(JsonObject const& object)
+void ZweipunktWebView::handle_file_picker_closed(JsonObject const& object)
 {
     auto id = object.get_u64("id"sv);
     auto is_open = any_of(m_open_requests, [&](auto const& request) { return request.kind == RequestKind::FilePicker && request.id == id; });
@@ -3854,7 +3854,7 @@ void EmacsWebView::handle_file_picker_closed(JsonObject const& object)
     }
     // A control connection that names a file that cannot be read is told so, and the picker stays open for another
     // answer. The client's user has chosen, and the page gets the files that can be read.
-    if (auto answer_to = echoed(object, "request"sv); !unread.is_empty() && EmacsServer::control_connection_of(answer_to).has_value()) {
+    if (auto answer_to = echoed(object, "request"sv); !unread.is_empty() && ZweipunktServer::control_connection_of(answer_to).has_value()) {
         send_error(unread.first(), move(answer_to));
         return;
     }
@@ -3866,7 +3866,7 @@ void EmacsWebView::handle_file_picker_closed(JsonObject const& object)
     confirm_answer("file_picker_closed"sv, object);
 }
 
-void EmacsWebView::handle_color_picker_closed(JsonObject const& object)
+void ZweipunktWebView::handle_color_picker_closed(JsonObject const& object)
 {
     if (!take_request(RequestKind::ColorPicker, object).has_value())
         return;
@@ -3878,7 +3878,7 @@ void EmacsWebView::handle_color_picker_closed(JsonObject const& object)
     confirm_answer("color_picker_closed"sv, object);
 }
 
-void EmacsWebView::handle_date_picker_closed(JsonObject const& object)
+void ZweipunktWebView::handle_date_picker_closed(JsonObject const& object)
 {
     if (!take_request(RequestKind::DatePicker, object).has_value())
         return;
@@ -3890,7 +3890,7 @@ void EmacsWebView::handle_date_picker_closed(JsonObject const& object)
     confirm_answer("date_picker_closed"sv, object);
 }
 
-void EmacsWebView::handle_permission_closed(JsonObject const& object)
+void ZweipunktWebView::handle_permission_closed(JsonObject const& object)
 {
     auto request = take_request(RequestKind::Permission, object);
     if (!request.has_value())
@@ -3911,7 +3911,7 @@ void EmacsWebView::handle_permission_closed(JsonObject const& object)
     confirm_answer("permission_closed"sv, object);
 }
 
-void EmacsWebView::handle_external_url_closed(JsonObject const& object)
+void ZweipunktWebView::handle_external_url_closed(JsonObject const& object)
 {
     auto request = take_request(RequestKind::ExternalURL, object);
     if (!request.has_value())
@@ -3921,7 +3921,7 @@ void EmacsWebView::handle_external_url_closed(JsonObject const& object)
     confirm_answer("external_url_closed"sv, object);
 }
 
-void EmacsWebView::did_request_context_menu(ContextMenuRequest request)
+void ZweipunktWebView::did_request_context_menu(ContextMenuRequest request)
 {
     auto url_or_null = [](Optional<Web::HTML::PreparedNavigationDescriptor> const& navigation) -> JsonValue {
         if (navigation.has_value())
@@ -3968,7 +3968,7 @@ void EmacsWebView::did_request_context_menu(ContextMenuRequest request)
     send(menu);
 }
 
-void EmacsWebView::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
+void ZweipunktWebView::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {
     for (auto const& representation : item.system_clipboard_representations) {
         auto const* text = representation.data.get_pointer<ByteString>();
@@ -3984,7 +3984,7 @@ void EmacsWebView::insert_clipboard_item(Web::Clipboard::SystemClipboardItem ite
 
 // What the page or the browser would open in a tab or window of its own gets a view when the client takes those.
 // Otherwise it is not shown: the client learns the URL, and may open it in a view.
-ViewImplementation* EmacsWebView::create_view_for_new_tab_or_window(IsPrivate is_private)
+ViewImplementation* ZweipunktWebView::create_view_for_new_tab_or_window(IsPrivate is_private)
 {
     if (auto* opened = m_server.open_view({}, *this, {}))
         return opened;
@@ -3994,17 +3994,17 @@ ViewImplementation* EmacsWebView::create_view_for_new_tab_or_window(IsPrivate is
     return view;
 }
 
-void EmacsWebView::did_visit_page(URL::URL const& url, Optional<String> const& title, HistoryVisitTransition transition)
+void ZweipunktWebView::did_visit_page(URL::URL const& url, Optional<String> const& title, HistoryVisitTransition transition)
 {
     m_server.history_store().record_visit(url, title, UnixDateTime::now(), transition);
 }
 
-void EmacsWebView::did_change_visited_page_title(URL::URL const& url, String const& title)
+void ZweipunktWebView::did_change_visited_page_title(URL::URL const& url, String const& title)
 {
     m_server.history_store().update_title(url, title);
 }
 
-void EmacsWebView::watch_blocked_popup(HeadlessWebView& popup)
+void ZweipunktWebView::watch_blocked_popup(HeadlessWebView& popup)
 {
     auto popup_view_id = popup.view_id();
 
@@ -4014,7 +4014,7 @@ void EmacsWebView::watch_blocked_popup(HeadlessWebView& popup)
     };
 
     // A window opened without a URL never gets one.
-    auto timer = Core::Timer::create_single_shot(popup_url_timeout, [weak_this = make_weak_ptr<EmacsWebView>(), popup_view_id] {
+    auto timer = Core::Timer::create_single_shot(popup_url_timeout, [weak_this = make_weak_ptr<ZweipunktWebView>(), popup_view_id] {
         if (weak_this)
             weak_this->report_blocked_popup(popup_view_id, {});
     });
@@ -4022,7 +4022,7 @@ void EmacsWebView::watch_blocked_popup(HeadlessWebView& popup)
     m_popup_timers.set(popup_view_id, move(timer));
 }
 
-void EmacsWebView::report_blocked_popup(u64 popup_view_id, Optional<URL::URL> const& url)
+void ZweipunktWebView::report_blocked_popup(u64 popup_view_id, Optional<URL::URL> const& url)
 {
     auto timer = m_popup_timers.take(popup_view_id);
     if (!timer.has_value())
@@ -4038,7 +4038,7 @@ void EmacsWebView::report_blocked_popup(u64 popup_view_id, Optional<URL::URL> co
     send(blocked);
 
     // Deferred, as the popup may be the view whose callback this is.
-    Core::deferred_invoke([weak_this = make_weak_ptr<EmacsWebView>()] {
+    Core::deferred_invoke([weak_this = make_weak_ptr<ZweipunktWebView>()] {
         if (weak_this)
             weak_this->close_child_web_views();
     });

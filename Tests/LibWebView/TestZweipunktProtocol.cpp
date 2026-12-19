@@ -10,10 +10,10 @@
 #include <AK/Math.h>
 #include <AK/StringBuilder.h>
 #include <LibTest/TestCase.h>
-#include <LibWebView/EmacsFrameTurns.h>
-#include <LibWebView/EmacsProtocol.h>
+#include <LibWebView/ZweipunktFrameTurns.h>
+#include <LibWebView/ZweipunktProtocol.h>
 
-using namespace WebView::EmacsProtocol;
+using namespace WebView::ZweipunktProtocol;
 using Web::UIEvents::KeyCode;
 using Web::UIEvents::KeyModifier;
 using Web::UIEvents::MouseButton;
@@ -590,7 +590,7 @@ struct Turns {
 
     Vector<u32> take_told() { return move(told); }
 
-    WebView::EmacsFrameTurns turns;
+    WebView::ZweipunktFrameTurns turns;
     Vector<u32> told;
 };
 

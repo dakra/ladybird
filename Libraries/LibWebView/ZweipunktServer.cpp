@@ -11,12 +11,12 @@
 #include <LibDatabase/Database.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/EmacsProtocol.h>
-#include <LibWebView/EmacsServer.h>
-#include <LibWebView/EmacsWebView.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/URL.h>
+#include <LibWebView/ZweipunktProtocol.h>
+#include <LibWebView/ZweipunktServer.h>
 #include <LibWebView/ZweipunktVersion.h>
+#include <LibWebView/ZweipunktWebView.h>
 
 #include <signal.h>
 #include <string.h>
@@ -35,7 +35,7 @@ static constexpr u32 maximum_browsing_history_entries = 2000;
 static constexpr size_t maximum_history_url_bytes = 4 * KiB;
 static constexpr size_t maximum_history_title_bytes = 1 * KiB;
 
-static EmacsServer* s_the_server;
+static ZweipunktServer* s_the_server;
 
 static JsonValue echoed(JsonObject const& object, StringView key)
 {
@@ -73,19 +73,19 @@ static NonnullOwnPtr<HistoryStore> create_history_store(BrowserOptions const& op
     return HistoryStore::create();
 }
 
-ErrorOr<NonnullOwnPtr<EmacsServer>> EmacsServer::create(Core::AnonymousBuffer theme, BrowserOptions const& options)
+ErrorOr<NonnullOwnPtr<ZweipunktServer>> ZweipunktServer::create(Core::AnonymousBuffer theme, BrowserOptions const& options)
 {
-    auto kind = options.emacs_socket_path.has_value() || options.emacs_socket_activation ? EmacsTransport::Kind::Socket : EmacsTransport::Kind::Stdio;
-    auto transport = TRY(EmacsTransport::create(kind));
-    auto maximum_views = options.emacs_maximum_views.value_or(default_maximum_views);
+    auto kind = options.zweipunkt_socket_path.has_value() || options.zweipunkt_socket_activation ? ZweipunktTransport::Kind::Socket : ZweipunktTransport::Kind::Stdio;
+    auto transport = TRY(ZweipunktTransport::create(kind));
+    auto maximum_views = options.zweipunkt_maximum_views.value_or(default_maximum_views);
     VERIFY(maximum_views >= 1 && maximum_views <= maximum_maximum_views);
-    auto server = adopt_own(*new EmacsServer(move(theme), move(transport), maximum_views, create_history_store(options)));
+    auto server = adopt_own(*new ZweipunktServer(move(theme), move(transport), maximum_views, create_history_store(options)));
 
     // NB: Without a URL on the command line, the options hold the new tab page.
     if (!options.raw_urls.is_empty() && !options.urls.is_empty()) {
-        auto width = clamp(options.window_width, 1, EmacsProtocol::maximum_viewport_dimension);
-        auto height = min(clamp(options.window_height, 1, EmacsProtocol::maximum_viewport_dimension), static_cast<int>(EmacsProtocol::maximum_viewport_area / width));
-        auto device_pixel_ratio = clamp(options.device_pixel_ratio, EmacsProtocol::minimum_device_pixel_ratio, EmacsProtocol::maximum_device_pixel_ratio);
+        auto width = clamp(options.window_width, 1, ZweipunktProtocol::maximum_viewport_dimension);
+        auto height = min(clamp(options.window_height, 1, ZweipunktProtocol::maximum_viewport_dimension), static_cast<int>(ZweipunktProtocol::maximum_viewport_area / width));
+        auto device_pixel_ratio = clamp(options.device_pixel_ratio, ZweipunktProtocol::minimum_device_pixel_ratio, ZweipunktProtocol::maximum_device_pixel_ratio);
         auto& view = server->create_view({ width, height }, device_pixel_ratio);
         view.load_from_browser_ui(options.urls.first());
     }
@@ -96,7 +96,7 @@ ErrorOr<NonnullOwnPtr<EmacsServer>> EmacsServer::create(Core::AnonymousBuffer th
 // time the server handles them.
 static constexpr auto control_connection_key = "control_connection"sv;
 
-Optional<u64> EmacsServer::control_connection_of(JsonValue const& request)
+Optional<u64> ZweipunktServer::control_connection_of(JsonValue const& request)
 {
     if (!request.is_object())
         return {};
@@ -109,7 +109,7 @@ static bool signal_is_ignored(int signal_number)
     return ::sigaction(signal_number, nullptr, &action) == 0 && action.sa_handler == SIG_IGN;
 }
 
-EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTransport> transport, size_t maximum_views, NonnullOwnPtr<HistoryStore> history_store)
+ZweipunktServer::ZweipunktServer(Core::AnonymousBuffer theme, NonnullOwnPtr<ZweipunktTransport> transport, size_t maximum_views, NonnullOwnPtr<HistoryStore> history_store)
     : m_theme(move(theme))
     , m_transport(move(transport))
     , m_history_store(move(history_store))
@@ -126,7 +126,7 @@ EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTranspo
     };
 
     m_transport->on_validate_hello = [](JsonObject const& hello) -> Optional<String> {
-        if (hello.get_u32("protocol"sv) != EmacsProtocol::protocol_version)
+        if (hello.get_u32("protocol"sv) != ZweipunktProtocol::protocol_version)
             return "unsupported protocol version"_string;
         return {};
     };
@@ -143,7 +143,7 @@ EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTranspo
         dbgln("zweipunkt: client disconnected");
         client_went_away();
         // Nothing can connect to the standard streams again.
-        if (m_transport->kind() == EmacsTransport::Kind::Stdio)
+        if (m_transport->kind() == ZweipunktTransport::Kind::Stdio)
             shut_down();
     };
 
@@ -171,7 +171,7 @@ EmacsServer::EmacsServer(Core::AnonymousBuffer theme, NonnullOwnPtr<EmacsTranspo
     }
 }
 
-EmacsServer::~EmacsServer()
+ZweipunktServer::~ZweipunktServer()
 {
     for (auto id : m_signal_handler_ids)
         Core::EventLoop::unregister_signal(id);
@@ -183,7 +183,7 @@ EmacsServer::~EmacsServer()
 
 // NB: A download that is not a view's own, such as one of a window that is not shown, is the only view's if there is
 //     one view.
-EmacsWebView* EmacsServer::view_of(ViewImplementation const* requesting_view)
+ZweipunktWebView* ZweipunktServer::view_of(ViewImplementation const* requesting_view)
 {
     for (auto& view : m_views) {
         if (view.ptr() == requesting_view)
@@ -194,7 +194,7 @@ EmacsWebView* EmacsServer::view_of(ViewImplementation const* requesting_view)
     return nullptr;
 }
 
-Optional<ByteString> EmacsServer::download_directory(StringView name, ViewImplementation const* requesting_view)
+Optional<ByteString> ZweipunktServer::download_directory(StringView name, ViewImplementation const* requesting_view)
 {
     if (!s_the_server)
         return {};
@@ -245,7 +245,7 @@ static StringView download_status_name(FileDownloader::DownloadStatus status)
     VERIFY_NOT_REACHED();
 }
 
-JsonObject EmacsServer::download_description(FileDownloader::Download const& download) const
+JsonObject ZweipunktServer::download_description(FileDownloader::Download const& download) const
 {
     JsonObject description;
     description.set("id"sv, download.id);
@@ -253,9 +253,9 @@ JsonObject EmacsServer::download_description(FileDownloader::Download const& dow
         description.set("view"sv, *view_id);
     else
         description.set("view"sv, JsonValue {});
-    description.set("url"sv, EmacsProtocol::wire_text(download.url.serialize(), maximum_download_url_bytes));
-    description.set("name"sv, EmacsProtocol::wire_text(download.destination.basename()));
-    description.set("path"sv, EmacsProtocol::wire_text(download.destination.string()));
+    description.set("url"sv, ZweipunktProtocol::wire_text(download.url.serialize(), maximum_download_url_bytes));
+    description.set("name"sv, ZweipunktProtocol::wire_text(download.destination.basename()));
+    description.set("path"sv, ZweipunktProtocol::wire_text(download.destination.string()));
     description.set("status"sv, download_status_name(download.status));
     description.set("received"sv, download.downloaded_size);
     if (download.total_size.has_value())
@@ -264,13 +264,13 @@ JsonObject EmacsServer::download_description(FileDownloader::Download const& dow
         description.set("total"sv, JsonValue {});
     description.set("resumable"sv, download.can_resume);
     if (download.status == FileDownloader::DownloadStatus::Failed && download.error.has_value())
-        description.set("error"sv, EmacsProtocol::wire_text(*download.error));
+        description.set("error"sv, ZweipunktProtocol::wire_text(*download.error));
     else
         description.set("error"sv, JsonValue {});
     return description;
 }
 
-void EmacsServer::download_added(FileDownloader::Download const& download)
+void ZweipunktServer::download_added(FileDownloader::Download const& download)
 {
     auto view_id = m_view_of_next_download;
     m_view_of_next_download = {};
@@ -291,17 +291,17 @@ void EmacsServer::download_added(FileDownloader::Download const& download)
         view->did_start_download();
 }
 
-Optional<String> EmacsServer::download_under_way(ReadonlySpan<u64> downloads) const
+Optional<String> ZweipunktServer::download_under_way(ReadonlySpan<u64> downloads) const
 {
     for (auto id : downloads) {
         auto download = Application::the().file_downloader().download(id);
         if (download.has_value() && download->status == FileDownloader::DownloadStatus::InProgress)
-            return EmacsProtocol::wire_text(download->destination.basename());
+            return ZweipunktProtocol::wire_text(download->destination.basename());
     }
     return {};
 }
 
-void EmacsServer::add_downloads_to(JsonObject& answer, u32 view) const
+void ZweipunktServer::add_downloads_to(JsonObject& answer, u32 view) const
 {
     JsonArray downloads;
     for (auto const& download : Application::the().file_downloader().downloads()) {
@@ -313,7 +313,7 @@ void EmacsServer::add_downloads_to(JsonObject& answer, u32 view) const
         answer.set("downloads"sv, move(downloads));
 }
 
-void EmacsServer::did_name_downloads_of(u32 view)
+void ZweipunktServer::did_name_downloads_of(u32 view)
 {
     for (auto& [id, origin] : m_download_origins) {
         if (origin.named_for != view || origin.was_named_as_over)
@@ -323,7 +323,7 @@ void EmacsServer::did_name_downloads_of(u32 view)
     }
 }
 
-void EmacsServer::handle_request_downloads(JsonObject const& message)
+void ZweipunktServer::handle_request_downloads(JsonObject const& message)
 {
     auto request = echoed(message, "request"sv);
     auto connection = control_connection_of(request);
@@ -345,14 +345,14 @@ void EmacsServer::handle_request_downloads(JsonObject const& message)
     send(answer);
 }
 
-void EmacsServer::download_updated(FileDownloader::Download const& download)
+void ZweipunktServer::download_updated(FileDownloader::Download const& download)
 {
     auto message = download_description(download);
     message.set("type"sv, "download"sv);
     send(message);
 }
 
-void EmacsServer::download_removed(u64 id, IsPrivate)
+void ZweipunktServer::download_removed(u64 id, IsPrivate)
 {
     m_download_origins.remove(id);
     JsonObject message;
@@ -361,7 +361,7 @@ void EmacsServer::download_removed(u64 id, IsPrivate)
     send(message);
 }
 
-void EmacsServer::handle_download_command(StringView type, JsonObject const& message)
+void ZweipunktServer::handle_download_command(StringView type, JsonObject const& message)
 {
     auto& file_downloader = Application::the().file_downloader();
     if (type == "clear_downloads"sv) {
@@ -406,13 +406,13 @@ void EmacsServer::handle_download_command(StringView type, JsonObject const& mes
     }
 }
 
-void EmacsServer::remove_history_since(UnixDateTime since)
+void ZweipunktServer::remove_history_since(UnixDateTime since)
 {
     if (s_the_server)
         s_the_server->m_history_store->remove_entries_accessed_since(since);
 }
 
-void EmacsServer::handle_request_browsing_history(JsonObject const& message)
+void ZweipunktServer::handle_request_browsing_history(JsonObject const& message)
 {
     auto request = echoed(message, "request"sv);
     if (request.is_null()) {
@@ -433,7 +433,7 @@ void EmacsServer::handle_request_browsing_history(JsonObject const& message)
         JsonObject object;
         object.set("url"sv, entry.url);
         if (entry.title.has_value())
-            object.set("title"sv, EmacsProtocol::wire_text(*entry.title, maximum_history_title_bytes));
+            object.set("title"sv, ZweipunktProtocol::wire_text(*entry.title, maximum_history_title_bytes));
         else
             object.set("title"sv, JsonValue {});
         entries.must_append(move(object));
@@ -446,7 +446,7 @@ void EmacsServer::handle_request_browsing_history(JsonObject const& message)
     send(answer);
 }
 
-void EmacsServer::client_went_away()
+void ZweipunktServer::client_went_away()
 {
     m_client = {};
     m_frame_turns.reset();
@@ -454,7 +454,7 @@ void EmacsServer::client_went_away()
         view->client_went_away();
 }
 
-void EmacsServer::shut_down()
+void ZweipunktServer::shut_down()
 {
     // The socket and the shared memory go now, in case the rest of the process does not get to exit in order.
     m_transport->shutdown();
@@ -462,7 +462,7 @@ void EmacsServer::shut_down()
     Core::EventLoop::current().quit(0);
 }
 
-bool EmacsServer::send(JsonObject const& message)
+bool ZweipunktServer::send(JsonObject const& message)
 {
     auto request = message.get("request"sv);
     if (auto connection = request.has_value() ? control_connection_of(*request) : Optional<u64> {}; connection.has_value()) {
@@ -478,7 +478,7 @@ bool EmacsServer::send(JsonObject const& message)
                 view->add_state_to(answer);
                 add_downloads_to(answer, view->id());
             }
-            return EmacsProtocol::encode_control_record(answer);
+            return ZweipunktProtocol::encode_control_record(answer);
         };
         auto has_state = true;
         auto record = encoded(has_state);
@@ -497,7 +497,7 @@ bool EmacsServer::send(JsonObject const& message)
         return true;
     }
 
-    auto record = EmacsProtocol::encode_control_record(message);
+    auto record = ZweipunktProtocol::encode_control_record(message);
     if (record.is_error()) {
         dbgln("zweipunkt: dropping a '{}' message that does not fit a record", message.get_string("type"sv).value_or({}));
         return false;
@@ -506,59 +506,59 @@ bool EmacsServer::send(JsonObject const& message)
     return true;
 }
 
-void EmacsServer::send_record(ByteBuffer&& record)
+void ZweipunktServer::send_record(ByteBuffer&& record)
 {
     if (has_ready_client())
         m_transport->send_record(move(record));
 }
 
-void EmacsServer::send_error(Optional<u32> view, StringView text, JsonValue request)
+void ZweipunktServer::send_error(Optional<u32> view, StringView text, JsonValue request)
 {
     JsonObject error;
     error.set("type"sv, "error"sv);
     if (view.has_value())
         error.set("view"sv, *view);
-    error.set("message"sv, EmacsProtocol::wire_text(text));
+    error.set("message"sv, ZweipunktProtocol::wire_text(text));
     if (!request.is_null())
         error.set("request"sv, move(request));
     send(error);
 }
 
-bool EmacsServer::begin_frame_turn(EmacsWebView& view)
+bool ZweipunktServer::begin_frame_turn(ZweipunktWebView& view)
 {
     return m_frame_turns.begin_turn(view.id(), m_transport->queued_bytes());
 }
 
-void EmacsServer::end_frame_turn(EmacsWebView& view, bool between_bands)
+void ZweipunktServer::end_frame_turn(ZweipunktWebView& view, bool between_bands)
 {
     m_frame_turns.end_turn(view.id(), between_bands);
 }
 
-void EmacsServer::stop_waiting_for_frame_turn(EmacsWebView& view)
+void ZweipunktServer::stop_waiting_for_frame_turn(ZweipunktWebView& view)
 {
     m_frame_turns.stop_waiting(view.id());
 }
 
-void EmacsServer::stop_sending_frames(EmacsWebView& view)
+void ZweipunktServer::stop_sending_frames(ZweipunktWebView& view)
 {
     m_frame_turns.stop_sending(view.id());
 }
 
-bool EmacsServer::connection_is_behind() const
+bool ZweipunktServer::connection_is_behind() const
 {
     return m_transport->queued_bytes() >= frame_bytes_budget;
 }
 
-void EmacsServer::connection_wrote()
+void ZweipunktServer::connection_wrote()
 {
     for (auto& view : m_views)
         view->connection_wrote();
     m_frame_turns.connection_wrote(m_transport->queued_bytes());
 }
 
-i64 EmacsServer::viewport_area_left_for(EmacsWebView const* view) const
+i64 ZweipunktServer::viewport_area_left_for(ZweipunktWebView const* view) const
 {
-    auto area = EmacsProtocol::maximum_total_viewport_area;
+    auto area = ZweipunktProtocol::maximum_total_viewport_area;
     for (auto const& other : m_views) {
         if (other.ptr() != view)
             area -= other->viewport_area();
@@ -566,7 +566,7 @@ i64 EmacsServer::viewport_area_left_for(EmacsWebView const* view) const
     return area;
 }
 
-bool EmacsServer::reaches(JsonValue const& request, EmacsWebView const& view) const
+bool ZweipunktServer::reaches(JsonValue const& request, ZweipunktWebView const& view) const
 {
     auto connection = control_connection_of(request);
     auto client = connection.has_value() ? m_control_clients.get(*connection) : Optional<ControlClient const&> {};
@@ -575,7 +575,7 @@ bool EmacsServer::reaches(JsonValue const& request, EmacsWebView const& view) co
     return view.owner().has_value() && *view.owner() == client->name;
 }
 
-EmacsWebView* EmacsServer::view_with_id(Optional<u32> view_id)
+ZweipunktWebView* ZweipunktServer::view_with_id(Optional<u32> view_id)
 {
     if (!view_id.has_value())
         return nullptr;
@@ -586,7 +586,7 @@ EmacsWebView* EmacsServer::view_with_id(Optional<u32> view_id)
     return nullptr;
 }
 
-void EmacsServer::view_did_close(Badge<EmacsWebView>, u32 view_id)
+void ZweipunktServer::view_did_close(Badge<ZweipunktWebView>, u32 view_id)
 {
     // NB: The view is gone for the client at once, as it was told so. It is destroyed later, as this is called from it.
     auto index = m_views.find_first_index_if([&](auto const& view) { return view->id() == view_id; });
@@ -599,14 +599,14 @@ void EmacsServer::view_did_close(Badge<EmacsWebView>, u32 view_id)
     });
 }
 
-EmacsWebView& EmacsServer::create_view(Web::DevicePixelSize size, double device_pixel_ratio, Optional<CanonicalTraversable&> traversable)
+ZweipunktWebView& ZweipunktServer::create_view(Web::DevicePixelSize size, double device_pixel_ratio, Optional<CanonicalTraversable&> traversable)
 {
     VERIFY(m_views.size() < m_maximum_views);
-    m_views.append(EmacsWebView::create(m_theme, size, device_pixel_ratio, *this, m_next_view_id++, traversable));
+    m_views.append(ZweipunktWebView::create(m_theme, size, device_pixel_ratio, *this, m_next_view_id++, traversable));
     return *m_views.last();
 }
 
-EmacsWebView* EmacsServer::open_view(Badge<EmacsWebView>, EmacsWebView& opener, Optional<CanonicalTraversable&> traversable)
+ZweipunktWebView* ZweipunktServer::open_view(Badge<ZweipunktWebView>, ZweipunktWebView& opener, Optional<CanonicalTraversable&> traversable)
 {
     // The window of a view that no client is shown is hidden as that view is, and no client has to take it.
     auto is_hidden = !opener.is_visible_to_client();
@@ -638,20 +638,20 @@ EmacsWebView* EmacsServer::open_view(Badge<EmacsWebView>, EmacsWebView& opener, 
         return &view;
     }
     // NB: The caller loads a URL in a view for a tab once this returns, which the first state then tells.
-    Core::deferred_invoke([this, weak_view = view.make_weak_ptr<EmacsWebView>()] {
+    Core::deferred_invoke([this, weak_view = view.make_weak_ptr<ZweipunktWebView>()] {
         if (weak_view && has_ready_client())
             weak_view->client_changed();
     });
     return &view;
 }
 
-void EmacsServer::remove_view(u32 view_id)
+void ZweipunktServer::remove_view(u32 view_id)
 {
     m_views.remove_first_matching([&](auto const& view) { return view->id() == view_id; });
     m_frame_turns.stop_sending(view_id);
 }
 
-void EmacsServer::handle_control(JsonObject const& message)
+void ZweipunktServer::handle_control(JsonObject const& message)
 {
     auto type = message.get_string("type"sv);
     if (!type.has_value())
@@ -743,7 +743,7 @@ void EmacsServer::handle_control(JsonObject const& message)
     }
 }
 
-void EmacsServer::handle_control_connection_message(u64 connection, JsonObject const& message)
+void ZweipunktServer::handle_control_connection_message(u64 connection, JsonObject const& message)
 {
     auto type = message.get_string("type"sv).value_or({});
     JsonObject request;
@@ -824,7 +824,7 @@ void EmacsServer::handle_control_connection_message(u64 connection, JsonObject c
     view->handle_message(type, command);
 }
 
-void EmacsServer::handle_request_views(JsonObject const& message)
+void ZweipunktServer::handle_request_views(JsonObject const& message)
 {
     auto request = echoed(message, "request"sv);
     if (request.is_null()) {
@@ -856,7 +856,7 @@ void EmacsServer::handle_request_views(JsonObject const& message)
     send(answer);
 }
 
-void EmacsServer::handle_hello(JsonObject const& message)
+void ZweipunktServer::handle_hello(JsonObject const& message)
 {
     // The client lists what it decodes in the order it prefers.
     m_client.accepts_zstd = false;
@@ -878,7 +878,7 @@ void EmacsServer::handle_hello(JsonObject const& message)
     if (auto directory = message.get_string("download_directory"sv); directory.has_value())
         m_download_directory = directory->to_byte_string();
 
-    dbgln("zweipunkt: client '{}' connected over {}", message.get_string("client"sv).value_or({}), m_transport->kind() == EmacsTransport::Kind::Stdio ? "stdio"sv : "a socket"sv);
+    dbgln("zweipunkt: client '{}' connected over {}", message.get_string("client"sv).value_or({}), m_transport->kind() == ZweipunktTransport::Kind::Stdio ? "stdio"sv : "a socket"sv);
 
     auto answer = welcome();
     answer.set("encoding"sv, m_client.accepts_zstd ? "zstd"sv : "raw"sv);
@@ -897,7 +897,7 @@ void EmacsServer::handle_hello(JsonObject const& message)
         view->client_changed();
 }
 
-JsonObject EmacsServer::welcome() const
+JsonObject ZweipunktServer::welcome() const
 {
     char hostname[256] {};
     (void)::gethostname(hostname, sizeof(hostname) - 1);
@@ -910,14 +910,14 @@ JsonObject EmacsServer::welcome() const
 #endif
 
     JsonObject host;
-    host.set("hostname"sv, EmacsProtocol::wire_text(StringView { hostname, strlen(hostname) }));
+    host.set("hostname"sv, ZweipunktProtocol::wire_text(StringView { hostname, strlen(hostname) }));
     host.set("platform"sv, platform);
 
     JsonObject welcome;
     welcome.set("type"sv, "welcome"sv);
-    welcome.set("protocol"sv, EmacsProtocol::protocol_version);
+    welcome.set("protocol"sv, ZweipunktProtocol::protocol_version);
     welcome.set("server"sv, zweipunkt_version_string());
-    welcome.set("log"sv, EmacsProtocol::wire_text(EmacsTransport::log_path()));
+    welcome.set("log"sv, ZweipunktProtocol::wire_text(ZweipunktTransport::log_path()));
     welcome.set("host"sv, move(host));
     JsonArray features;
     features.must_append("hints"sv);
@@ -926,7 +926,7 @@ JsonObject EmacsServer::welcome() const
     features.must_append("downloads"sv);
     features.must_append("history"sv);
     features.must_append("source"sv);
-    if (m_transport->kind() == EmacsTransport::Kind::Socket)
+    if (m_transport->kind() == ZweipunktTransport::Kind::Socket)
         features.must_append("control"sv);
     features.must_append("click_load"sv);
     features.must_append("load_result"sv);
@@ -949,7 +949,7 @@ JsonObject EmacsServer::welcome() const
     return welcome;
 }
 
-void EmacsServer::handle_create_view(JsonObject const& message)
+void ZweipunktServer::handle_create_view(JsonObject const& message)
 {
     auto request = echoed(message, "request"sv);
     if (m_views.size() >= m_maximum_views) {
@@ -959,7 +959,7 @@ void EmacsServer::handle_create_view(JsonObject const& message)
         return;
     }
 
-    auto viewport = EmacsProtocol::viewport_from(message, { { 800, 600 }, 1.0 }, viewport_area_left_for(nullptr));
+    auto viewport = ZweipunktProtocol::viewport_from(message, { { 800, 600 }, 1.0 }, viewport_area_left_for(nullptr));
     if (viewport.is_error()) {
         send_error({}, viewport.error().string_literal(), request);
         return;
@@ -1003,7 +1003,7 @@ void EmacsServer::handle_create_view(JsonObject const& message)
         view.client_changed();
 }
 
-void EmacsServer::handle_close_view(JsonObject const& message)
+void ZweipunktServer::handle_close_view(JsonObject const& message)
 {
     auto request = echoed(message, "request"sv);
     auto is_for_control_connection = control_connection_of(request).has_value();

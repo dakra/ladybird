@@ -20,20 +20,20 @@
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <LibCore/Forward.h>
-#include <LibWebView/EmacsProtocol.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/ZweipunktProtocol.h>
 
 #include <sys/types.h>
 
 namespace WebView {
 
-// The byte stream to the Emacs client: the standard streams this process was started with, or connections on a Unix
-// socket. It turns a stream into records and queues what the client is slow to read.
+// The byte stream to the client: the standard streams this process was started with, or connections on a Unix socket.
+// It turns a stream into records and queues what the client is slow to read.
 //
 // A connection becomes the client once it has said a hello that the server accepts. On a socket that takes the place of
 // the client before it, which is told so; connections that have yet to say hello leave the client alone. A connection to
 // a socket that says control_hello instead becomes a control connection, of which there can be several beside the client.
-class WEBVIEW_API EmacsTransport : public Weakable<EmacsTransport> {
+class WEBVIEW_API ZweipunktTransport : public Weakable<ZweipunktTransport> {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
@@ -76,8 +76,8 @@ public:
     // Tells the waiting process, if there is one, that the server accepts connections, or why it does not.
     static void notify_starter(Optional<ByteString> const& failure);
 
-    static ErrorOr<NonnullOwnPtr<EmacsTransport>> create(Kind);
-    ~EmacsTransport();
+    static ErrorOr<NonnullOwnPtr<ZweipunktTransport>> create(Kind);
+    ~ZweipunktTransport();
 
     // Says why a hello is not acceptable, or nothing for one that is.
     Function<Optional<String>(JsonObject const&)> on_validate_hello;
@@ -125,7 +125,7 @@ private:
         RefPtr<Core::Notifier> read_notifier;
         RefPtr<Core::Notifier> write_notifier;
         RefPtr<Core::Timer> drain_timer;
-        EmacsProtocol::RecordReader reader;
+        ZweipunktProtocol::RecordReader reader;
         Queue<ByteBuffer> outbox;
         size_t outbox_offset { 0 };
         size_t outbox_size { 0 };
@@ -138,7 +138,7 @@ private:
         Failed,
     };
 
-    explicit EmacsTransport(Kind);
+    explicit ZweipunktTransport(Kind);
 
     static ErrorOr<void> listen(ByteString const& socket_path);
     // Takes the listening socket that systemd or launchd made for this process: with LISTEN_PID naming this process,

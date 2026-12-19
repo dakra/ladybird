@@ -50,8 +50,8 @@ u64 next_ref(Web::Page&, u64 first_new_ref);
 GC::Ptr<Web::DOM::Element> cover_of_page(Web::Page&);
 
 // Acts on the element that find() finds, for the UI process, which asks again while the answer says what is in the way:
-// what find() tells, "disabled", "read_only", "covered" or "unfocused". The action is that of a message of the Emacs
-// protocol: "wait_for" and "fill" answer "done", and so do "press" once the element has the focus and "hover" once the
+// what find() tells, "disabled", "read_only", "covered" or "unfocused". The action is that of a message to
+// zweipunkt: "wait_for" and "fill" answer "done", and so do "press" once the element has the focus and "hover" once the
 // pointer is over it; "type" is a "fill" whose text the UI process types with keys, and answers "selected" once a text
 // field has the focus and all of its text is selected, and "done" for what "fill" fills without typing; "click" answers
 // "click" with the point to click in the device pixels of the viewport of the local root that the element is in, that

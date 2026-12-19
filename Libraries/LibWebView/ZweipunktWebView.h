@@ -18,22 +18,22 @@
 #include <LibGfx/Rect.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
-#include <LibWebView/EmacsFrameEncoder.h>
-#include <LibWebView/EmacsProtocol.h>
-#include <LibWebView/EmacsTransport.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Options.h>
+#include <LibWebView/ZweipunktFrameEncoder.h>
+#include <LibWebView/ZweipunktProtocol.h>
+#include <LibWebView/ZweipunktTransport.h>
 
 namespace WebView {
 
-class EmacsServer;
+class ZweipunktServer;
 
-// A view whose page an Emacs client shows: frames go to the client as frame records, the client's control messages
-// become input and commands, and what a browser window would ask its user goes to the client as requests it answers.
-class WEBVIEW_API EmacsWebView final : public HeadlessWebView {
+// A view whose page a client shows: frames go to the client as frame records, the client's control messages become
+// input and commands, and what a browser window would ask its user goes to the client as requests it answers.
+class WEBVIEW_API ZweipunktWebView final : public HeadlessWebView {
 public:
-    static NonnullOwnPtr<EmacsWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize, double device_pixel_ratio, EmacsServer&, u32 id, Optional<CanonicalTraversable&> = {});
-    virtual ~EmacsWebView() override;
+    static NonnullOwnPtr<ZweipunktWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize, double device_pixel_ratio, ZweipunktServer&, u32 id, Optional<CanonicalTraversable&> = {});
+    virtual ~ZweipunktWebView() override;
 
     u32 id() const { return m_id; }
 
@@ -167,10 +167,10 @@ private:
         Optional<u64> ref;
         String text;
         // The key of a press, and what is held with it.
-        EmacsProtocol::Key key {};
+        ZweipunktProtocol::Key key {};
         Web::UIEvents::KeyModifier modifiers { Web::UIEvents::KeyModifier::Mod_None };
         // The keys that type the text of a fill with keys.
-        Vector<EmacsProtocol::Key> keys;
+        Vector<ZweipunktProtocol::Key> keys;
         // The part of the outline that a request_snapshot asks for.
         u64 offset { 0 };
         u64 limit { 0 };
@@ -224,7 +224,7 @@ private:
         // frames are asked for theirs: the frame that is asked for, the page that gave each part, and the frames that
         // were asked for.
         struct Outline {
-            Vector<EmacsProtocol::OutlinePart> parts;
+            Vector<ZweipunktProtocol::OutlinePart> parts;
             Vector<NonnullRefPtr<WebContentPage>> hosts;
             HashTable<Web::HTML::CrossProcessId> asked_for;
             size_t part { 0 };
@@ -282,7 +282,7 @@ private:
         // The processes asked, and those yet to answer.
         Vector<NonnullRefPtr<WebContentPage>> pages;
         Vector<WebContentPage*> pages_to_answer;
-        Vector<EmacsProtocol::HintAnswerFromProcess> answers;
+        Vector<ZweipunktProtocol::HintAnswerFromProcess> answers;
         Vector<HintTarget> targets;
         Vector<String> labels;
         bool listed { false };
@@ -316,7 +316,7 @@ private:
         Cancelled,
     };
 
-    EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize, double device_pixel_ratio, EmacsServer&, u32 id);
+    ZweipunktWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize, double device_pixel_ratio, ZweipunktServer&, u32 id);
 
     // ^ViewImplementation
     virtual void did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect) override;
@@ -384,7 +384,7 @@ private:
     // Forgets what a control connection asked for, or without one the client.
     void drop_requests_from(Optional<u64> control_connection);
     void handle_element_request(StringView type, JsonObject const&);
-    u64 add_element_request(JsonValue request, StringView type, EmacsProtocol::ElementRequest, Optional<ByteString> path);
+    u64 add_element_request(JsonValue request, StringView type, ZweipunktProtocol::ElementRequest, Optional<ByteString> path);
     // Begins a round of looking for the element, or looks at what the message waits for.
     void ask_about_element(u64 id);
     void ask_next_page_about_element(u64 id);
@@ -477,7 +477,7 @@ private:
     void watch_blocked_popup(HeadlessWebView&);
     void report_blocked_popup(u64 popup_view_id, Optional<URL::URL> const&);
 
-    EmacsServer& m_server;
+    ZweipunktServer& m_server;
     u32 m_id { 0 };
 
     // Whether a client has been told of the view, in a welcome or a view_created message. Until then nothing about the
@@ -505,12 +505,12 @@ private:
     // What is left to send of a frame too large for one record.
     Optional<Gfx::IntRect> m_remaining_bands;
     Gfx::IntSize m_last_sent_frame_size;
-    EmacsFrameEncoder m_frame_encoder;
+    ZweipunktFrameEncoder m_frame_encoder;
 
-    OwnPtr<EmacsSharedFrameBuffer> m_shared_frame_buffer;
+    OwnPtr<ZweipunktSharedFrameBuffer> m_shared_frame_buffer;
     // The segment the client read frames from before the current one, which lasts until the client has a frame in
     // the current one.
-    OwnPtr<EmacsSharedFrameBuffer> m_retired_shared_frame_buffer;
+    OwnPtr<ZweipunktSharedFrameBuffer> m_retired_shared_frame_buffer;
     Gfx::IntSize m_shared_frame_size;
 
     Web::UIEvents::MouseButton m_held_mouse_buttons { Web::UIEvents::MouseButton::None };

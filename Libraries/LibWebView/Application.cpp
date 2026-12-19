@@ -119,8 +119,8 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 #if !defined(AK_OS_WINDOWS)
-#    include <LibWebView/EmacsServer.h>
 #    include <LibWebView/TerminalWebView.h>
+#    include <LibWebView/ZweipunktServer.h>
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -426,16 +426,16 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 #if !defined(AK_OS_WINDOWS)
     // A server started in the background tells the process that waits for it why it did not start.
     if (result.is_error())
-        EmacsTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", result.error()));
+        ZweipunktTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", result.error()));
 #endif
     return result;
 }
 
 ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& arguments)
 {
-    [[maybe_unused]] bool is_background_emacs_server = false;
+    [[maybe_unused]] bool is_background_server = false;
 #if !defined(AK_OS_WINDOWS)
-    is_background_emacs_server = TRY(EmacsTransport::take_starter_fd());
+    is_background_server = TRY(ZweipunktTransport::take_starter_fd());
 #endif
 
     TRY(handle_attached_debugger());
@@ -449,12 +449,12 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
     Optional<int> window_width;
     Optional<int> window_height;
     Optional<double> device_pixel_ratio;
-    Optional<StringView> emacs_socket_path;
-    bool emacs_default_socket = false;
-    bool emacs_socket_activation = false;
-    bool emacs_background = false;
-    Optional<StringView> emacs_log_path;
-    Optional<size_t> emacs_maximum_views;
+    Optional<StringView> zweipunkt_socket_path;
+    bool zweipunkt_default_socket = false;
+    bool zweipunkt_socket_activation = false;
+    bool zweipunkt_background = false;
+    Optional<StringView> zweipunkt_log_path;
+    Optional<size_t> zweipunkt_maximum_views;
     Optional<u32> screenshot_delay;
     Optional<StringView> screenshot_path;
     bool new_window = false;
@@ -551,12 +551,12 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
     args_parser.add_option(window_width, "Set viewport width in pixels (default: 800) (currently only supported for headless mode)", "window-width", 0, "pixels");
     args_parser.add_option(window_height, "Set viewport height in pixels (default: 600) (currently only supported for headless mode)", "window-height", 0, "pixels");
     args_parser.add_option(device_pixel_ratio, "Set the device pixel ratio (default: 1) (only supported for headless terminal mode)", "device-pixel-ratio", 0, "ratio");
-    args_parser.add_option(emacs_socket_path, "Serve the client on a Unix socket instead of stdio (only supported for headless server mode)", "server-socket", 0, "path");
-    args_parser.add_option(emacs_default_socket, "Serve the client on the Unix socket $XDG_RUNTIME_DIR/zweipunkt.sock, or without XDG_RUNTIME_DIR, zweipunkt-<uid>/zweipunkt.sock in $TMPDIR or /tmp (only supported for headless server mode)", "server-default-socket");
-    args_parser.add_option(emacs_socket_activation, "Serve the client on the listening Unix socket that systemd or launchd made for this process (only supported for headless server mode)", "server-socket-activation");
-    args_parser.add_option(emacs_background, "Serve the client in the background, and exit once its socket accepts connections (only supported for headless server mode)", "server-background");
-    args_parser.add_option(emacs_log_path, "Write log output to the given file (only supported for headless server mode)", "server-log", 0, "path");
-    args_parser.add_option(emacs_maximum_views, "Serve at most this many views at a time, from 1 to 64 (default: 16) (only supported for headless server mode)", "server-max-views", 0, "count");
+    args_parser.add_option(zweipunkt_socket_path, "Serve the client on a Unix socket instead of stdio (only supported for headless server mode)", "server-socket", 0, "path");
+    args_parser.add_option(zweipunkt_default_socket, "Serve the client on the Unix socket $XDG_RUNTIME_DIR/zweipunkt.sock, or without XDG_RUNTIME_DIR, zweipunkt-<uid>/zweipunkt.sock in $TMPDIR or /tmp (only supported for headless server mode)", "server-default-socket");
+    args_parser.add_option(zweipunkt_socket_activation, "Serve the client on the listening Unix socket that systemd or launchd made for this process (only supported for headless server mode)", "server-socket-activation");
+    args_parser.add_option(zweipunkt_background, "Serve the client in the background, and exit once its socket accepts connections (only supported for headless server mode)", "server-background");
+    args_parser.add_option(zweipunkt_log_path, "Write log output to the given file (only supported for headless server mode)", "server-log", 0, "path");
+    args_parser.add_option(zweipunkt_maximum_views, "Serve at most this many views at a time, from 1 to 64 (default: 16) (only supported for headless server mode)", "server-max-views", 0, "count");
     args_parser.add_option(certificates, "Path to a certificate file", "certificate", 'C', "certificate");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
@@ -796,42 +796,42 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
         m_browser_options.window_height = *window_height;
     if (device_pixel_ratio.has_value())
         m_browser_options.device_pixel_ratio = *device_pixel_ratio;
-    if (emacs_socket_path.has_value())
-        m_browser_options.emacs_socket_path = *emacs_socket_path;
+    if (zweipunkt_socket_path.has_value())
+        m_browser_options.zweipunkt_socket_path = *zweipunkt_socket_path;
 #if !defined(AK_OS_WINDOWS)
-    if (emacs_socket_activation) {
+    if (zweipunkt_socket_activation) {
         if (headless_mode != HeadlessMode::Server)
             return Error::from_string_literal("--server-socket-activation needs --headless=server");
-        if (emacs_socket_path.has_value() || emacs_default_socket)
+        if (zweipunkt_socket_path.has_value() || zweipunkt_default_socket)
             return Error::from_string_literal("--server-socket-activation cannot be given with --server-socket or --server-default-socket");
-        if (emacs_background)
+        if (zweipunkt_background)
             return Error::from_string_literal("--server-socket-activation and --server-background cannot be given together");
-        m_browser_options.emacs_socket_activation = true;
+        m_browser_options.zweipunkt_socket_activation = true;
     }
-    if (emacs_default_socket) {
-        if (emacs_socket_path.has_value())
+    if (zweipunkt_default_socket) {
+        if (zweipunkt_socket_path.has_value())
             return Error::from_string_literal("--server-socket and --server-default-socket cannot be given together");
         if (headless_mode != HeadlessMode::Server)
             return Error::from_string_literal("--server-default-socket needs --headless=server");
-        m_browser_options.emacs_socket_path = TRY(EmacsTransport::default_socket_path());
+        m_browser_options.zweipunkt_socket_path = TRY(ZweipunktTransport::default_socket_path());
     }
-    if (m_browser_options.emacs_socket_path.has_value())
-        TRY(EmacsTransport::validate_socket_path(*m_browser_options.emacs_socket_path));
-    if (emacs_background && headless_mode != HeadlessMode::Server)
+    if (m_browser_options.zweipunkt_socket_path.has_value())
+        TRY(ZweipunktTransport::validate_socket_path(*m_browser_options.zweipunkt_socket_path));
+    if (zweipunkt_background && headless_mode != HeadlessMode::Server)
         return Error::from_string_literal("--server-background needs --headless=server");
-    if (emacs_background && !m_browser_options.emacs_socket_path.has_value())
+    if (zweipunkt_background && !m_browser_options.zweipunkt_socket_path.has_value())
         return Error::from_string_literal("--server-background needs --server-socket or --server-default-socket");
-    if (is_background_emacs_server && !emacs_background)
+    if (is_background_server && !zweipunkt_background)
         return Error::from_string_literal("The pipe to a starting process is only for a server started with --server-background");
 #endif
-    if (emacs_log_path.has_value())
-        m_browser_options.emacs_log_path = *emacs_log_path;
-    if (emacs_maximum_views.has_value()) {
+    if (zweipunkt_log_path.has_value())
+        m_browser_options.zweipunkt_log_path = *zweipunkt_log_path;
+    if (zweipunkt_maximum_views.has_value()) {
 #if !defined(AK_OS_WINDOWS)
-        if (*emacs_maximum_views < 1 || *emacs_maximum_views > EmacsServer::maximum_maximum_views)
+        if (*zweipunkt_maximum_views < 1 || *zweipunkt_maximum_views > ZweipunktServer::maximum_maximum_views)
             return Error::from_string_literal("--server-max-views must be from 1 to 64");
 #endif
-        m_browser_options.emacs_maximum_views = *emacs_maximum_views;
+        m_browser_options.zweipunkt_maximum_views = *zweipunkt_maximum_views;
     }
 
 #if !defined(AK_OS_WINDOWS)
@@ -839,12 +839,12 @@ ErrorOr<void> Application::initialize_from_arguments(Main::Arguments const& argu
         TRY(TerminalWebView::take_over_terminal());
     if (headless_mode == HeadlessMode::Server) {
         // The server that runs in the background is started from here, and this process only waits for it.
-        if (emacs_background && !is_background_emacs_server) {
-            m_background_start_exit_status = TRY(EmacsTransport::start_in_background(arguments.strings));
+        if (zweipunkt_background && !is_background_server) {
+            m_background_start_exit_status = TRY(ZweipunktTransport::start_in_background(arguments.strings));
             return {};
         }
-        auto kind = m_browser_options.emacs_socket_path.has_value() || m_browser_options.emacs_socket_activation ? EmacsTransport::Kind::Socket : EmacsTransport::Kind::Stdio;
-        TRY(EmacsTransport::take_over_stdio(kind, m_browser_options.emacs_socket_path, m_browser_options.emacs_log_path));
+        auto kind = m_browser_options.zweipunkt_socket_path.has_value() || m_browser_options.zweipunkt_socket_activation ? ZweipunktTransport::Kind::Socket : ZweipunktTransport::Kind::Stdio;
+        TRY(ZweipunktTransport::take_over_stdio(kind, m_browser_options.zweipunkt_socket_path, m_browser_options.zweipunkt_log_path));
     }
 #endif
 
@@ -3822,14 +3822,14 @@ ErrorOr<int> Application::execute()
         auto theme = TRY(Gfx::load_system_theme(theme_path.string()));
 
 #if !defined(AK_OS_WINDOWS)
-        // The Emacs client creates the view, so the server also runs without a URL.
+        // The client creates the view, so the server also runs without a URL.
         if (*m_browser_options.headless_mode == HeadlessMode::Server) {
-            auto emacs_server = EmacsServer::create(move(theme), m_browser_options);
-            if (emacs_server.is_error()) {
-                EmacsTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", emacs_server.error()));
-                return emacs_server.release_error();
+            auto zweipunkt_server = ZweipunktServer::create(move(theme), m_browser_options);
+            if (zweipunkt_server.is_error()) {
+                ZweipunktTransport::notify_starter(ByteString::formatted("Unable to start the server: {}", zweipunkt_server.error()));
+                return zweipunkt_server.release_error();
             }
-            EmacsTransport::notify_starter({});
+            ZweipunktTransport::notify_starter({});
             return m_event_loop->exec();
         }
 
@@ -4021,10 +4021,10 @@ static LexicalPath unique_download_path(ByteString const& downloads_directory, S
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file, ViewImplementation const* view) const
 {
 #if !defined(AK_OS_WINDOWS)
-    // The Emacs client is told about a download, not asked where to save it.
+    // The client is told about a download, not asked where to save it.
     if (browser_options().headless_mode == HeadlessMode::Server) {
         auto name = Web::sanitize_suggested_download_filename(file);
-        auto directory = EmacsServer::download_directory(name.bytes_as_string_view(), view);
+        auto directory = ZweipunktServer::download_directory(name.bytes_as_string_view(), view);
         if (!directory.has_value())
             return Error::from_errno(ECANCELED);
         return unique_download_path(*directory, name);
@@ -4190,8 +4190,8 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
             dbgln("Unable to remove the websites of crash reports: {}", result.error());
         CrashReportOutbox::the().reports_changed();
 #if !defined(AK_OS_WINDOWS)
-        // NB: The Emacs server keeps the history that a UI would keep.
-        EmacsServer::remove_history_since(options.since);
+        // NB: The server keeps the history that a UI would keep.
+        ZweipunktServer::remove_history_since(options.since);
 #endif
         did_change_history = true;
     }
