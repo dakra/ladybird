@@ -193,12 +193,14 @@ def pack_sources(archive: Path, build: Path, packages: list[str], scratch: Path)
     """Pack the source code of the vcpkg ports under the LGPL and of the Debian packages."""
     directory = scratch / archive.stem
     directory.mkdir()
-    shutil.copy(build / "third-party-sources.tar", directory)
     if packages:
         wanted = run("dpkg-query", "-W", "-f", "${source:Package}=${source:Version}\n", *packages).split()
         run("apt-get", "source", "--download-only", *sorted(set(wanted)), directory=directory)
-    with tarfile.open(archive, "w") as tar:
+    with tarfile.open(archive, "w") as tar, tarfile.open(build / "third-party-sources.tar") as ports:
         tar.add(directory, directory.name, filter=without_owner)
+        for port in ports:
+            port.name = f"{directory.name}/{port.name}"
+            tar.addfile(without_owner(port), ports.extractfile(port))
 
 
 def verify(root: Path, programs: list[Path], libraries: list[Path], build: Path) -> None:

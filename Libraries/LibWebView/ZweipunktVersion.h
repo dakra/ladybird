@@ -11,7 +11,7 @@
 
 namespace WebView {
 
-// The same as the version of ladybird.el, the Emacs package.
+// The version of the server, whose releases are apart from those of Ladybird and of ladybird.el.
 inline constexpr auto ZWEIPUNKT_VERSION = "0.1.0"sv;
 
 // The commit of Ladybird's master branch that this branch is based on, and the day of that commit.
