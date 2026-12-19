@@ -128,12 +128,15 @@ if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS))
     add_subdirectory(Utilities)
 
     include(CTest)
-    if (BUILD_TESTING)
+    if (BUILD_TESTING AND NOT ZWEIPUNKT_ONLY)
         add_subdirectory(Tests)
     endif()
 endif()
 
-if (ENABLE_GUI_TARGETS)
+if (ZWEIPUNKT_ONLY)
+    add_subdirectory(Services)
+    add_subdirectory(UI/Zweipunkt)
+elseif (ENABLE_GUI_TARGETS)
     add_subdirectory(Services)
     add_subdirectory(UI)
 
