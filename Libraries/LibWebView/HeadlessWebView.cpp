@@ -13,6 +13,11 @@ namespace WebView {
 static Web::DevicePixelRect const screen_rect { 0, 0, 1920, 1080 };
 static constexpr auto child_close_timeout_ms = 1000;
 
+static Web::HTML::VisibilityState initial_visibility_state(HeadlessWebView::IsShownToAUser is_shown_to_a_user)
+{
+    return is_shown_to_a_user == HeadlessWebView::IsShownToAUser::Yes ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden;
+}
+
 // A headless window is never shown, so it only changes size to keep the aspect ratio of its video.
 class HeadlessPictureInPictureWindow final : public PictureInPictureWindow {
 public:
@@ -54,10 +59,10 @@ NonnullOwnPtr<PictureInPictureWindow> HeadlessWebView::create_picture_in_picture
     return make<HeadlessPictureInPictureWindow>(size, move(view));
 }
 
-ErrorOr<NonnullOwnPtr<HeadlessWebView>> HeadlessWebView::try_create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate is_private)
+ErrorOr<NonnullOwnPtr<HeadlessWebView>> HeadlessWebView::try_create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate is_private, IsShownToAUser is_shown_to_a_user)
 {
-    auto view = adopt_own(*new HeadlessWebView(move(theme), window_size, is_private));
-    TRY(view->initialize_tab(Web::HTML::VisibilityState::Visible));
+    auto view = adopt_own(*new HeadlessWebView(move(theme), window_size, is_private, is_shown_to_a_user));
+    TRY(view->initialize_tab(initial_visibility_state(is_shown_to_a_user)));
 
     return view;
 }
@@ -67,21 +72,22 @@ NonnullOwnPtr<HeadlessWebView> HeadlessWebView::create(Core::AnonymousBuffer the
     return MUST(try_create(move(theme), window_size, is_private));
 }
 
-NonnullOwnPtr<HeadlessWebView> HeadlessWebView::create_child(HeadlessWebView& parent, CanonicalTraversable& traversable, IsOwnedByParent is_owned_by_parent)
+NonnullOwnPtr<HeadlessWebView> HeadlessWebView::create_child(HeadlessWebView& parent, CanonicalTraversable& traversable, IsOwnedByParent is_owned_by_parent, IsShownToAUser is_shown_to_a_user)
 {
-    auto view = adopt_own(*new HeadlessWebView(parent.m_theme, parent.m_viewport_size, parent.is_private()));
+    auto view = adopt_own(*new HeadlessWebView(parent.m_theme, parent.m_viewport_size, parent.is_private(), is_shown_to_a_user));
     if (is_owned_by_parent == IsOwnedByParent::Yes)
         view->set_owner_view(parent);
 
-    MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible, traversable));
+    MUST(view->initialize_tab(initial_visibility_state(is_shown_to_a_user), traversable));
 
     return view;
 }
 
-HeadlessWebView::HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, IsPrivate is_private)
+HeadlessWebView::HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, IsPrivate is_private, IsShownToAUser is_shown_to_a_user)
     : ViewImplementation(is_private)
     , m_theme(move(theme))
     , m_viewport_size(viewport_size)
+    , m_is_shown_to_a_user(is_shown_to_a_user)
 {
     // A headless window is exactly its viewport, so every page gets the viewport as its window size.
     m_window_size = viewport_size.to_type<int>();
@@ -89,7 +95,7 @@ HeadlessWebView::HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSi
     set_current_tab_of_window(true);
 
     on_new_web_view = [this](auto, auto, CanonicalTraversable& traversable) {
-        auto web_view = HeadlessWebView::create_child(*this, traversable);
+        auto web_view = HeadlessWebView::create_child(*this, traversable, IsOwnedByParent::No, m_is_shown_to_a_user);
 
         return adopt_child_web_view(move(web_view)).handle();
     };
@@ -245,7 +251,7 @@ HeadlessWebView& HeadlessWebView::adopt_child_web_view(NonnullOwnPtr<HeadlessWeb
 // A headless browser has no tabs or windows, so what the browser UI would open in a new one gets a view of its own.
 ViewImplementation* HeadlessWebView::create_view_for_new_tab_or_window(IsPrivate is_private)
 {
-    auto view = HeadlessWebView::try_create(m_theme, m_viewport_size, is_private);
+    auto view = HeadlessWebView::try_create(m_theme, m_viewport_size, is_private, m_is_shown_to_a_user);
     if (view.is_error()) {
         dbgln("Failed to create a view for a new tab or window: {}", view.error());
         return nullptr;

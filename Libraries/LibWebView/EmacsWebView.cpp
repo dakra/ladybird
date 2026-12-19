@@ -230,7 +230,8 @@ NonnullOwnPtr<EmacsWebView> EmacsWebView::create(Core::AnonymousBuffer theme, We
 }
 
 EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, EmacsServer& server, u32 id)
-    : HeadlessWebView(move(theme), viewport_size)
+    // NB: Nobody is shown the headless view that stands in for a window that the server refuses a view.
+    : HeadlessWebView(move(theme), viewport_size, IsPrivate::No, IsShownToAUser::No)
     , m_server(server)
     , m_id(id)
 {
@@ -515,7 +516,7 @@ EmacsWebView::EmacsWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize vie
         if (auto* view = m_server.open_view({}, *this, traversable))
             return view->handle();
         // Otherwise the page gets the window it asked for, which nobody is shown and which closes once its URL is known.
-        auto& popup = adopt_child_web_view(HeadlessWebView::create_child(*this, traversable));
+        auto& popup = adopt_child_web_view(HeadlessWebView::create_child(*this, traversable, IsOwnedByParent::No, m_is_shown_to_a_user));
         watch_blocked_popup(popup);
         return popup.handle();
     };

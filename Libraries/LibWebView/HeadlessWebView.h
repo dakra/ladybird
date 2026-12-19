@@ -21,16 +21,22 @@ class WEBVIEW_API HeadlessWebView : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static ErrorOr<NonnullOwnPtr<HeadlessWebView>> try_create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No);
+    enum class IsShownToAUser : bool {
+        No,
+        Yes,
+    };
+    static ErrorOr<NonnullOwnPtr<HeadlessWebView>> try_create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No, IsShownToAUser = IsShownToAUser::Yes);
     static NonnullOwnPtr<HeadlessWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No);
     enum class IsOwnedByParent : bool {
         No,
         Yes,
     };
-    static NonnullOwnPtr<HeadlessWebView> create_child(HeadlessWebView&, CanonicalTraversable&, IsOwnedByParent = IsOwnedByParent::No);
+    static NonnullOwnPtr<HeadlessWebView> create_child(HeadlessWebView&, CanonicalTraversable&, IsOwnedByParent = IsOwnedByParent::No, IsShownToAUser = IsShownToAUser::Yes);
     static NonnullOwnPtr<PictureInPictureWindow> create_picture_in_picture_window(HeadlessWebView& requesting_view, CanonicalTraversable&, Gfx::IntSize video_size);
 
     void reset_viewport_size(Web::DevicePixelSize);
+
+    virtual bool is_shown_to_a_user() const override { return m_is_shown_to_a_user == IsShownToAUser::Yes; }
 
     void close_child_web_views()
     {
@@ -53,7 +59,7 @@ public:
     }
 
 protected:
-    HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, IsPrivate = IsPrivate::No);
+    HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, IsPrivate = IsPrivate::No, IsShownToAUser = IsShownToAUser::Yes);
 
     void propagate_web_content_crash(WebContentCrashReason);
     HeadlessWebView& adopt_child_web_view(NonnullOwnPtr<HeadlessWebView>);
@@ -70,6 +76,10 @@ protected:
 
     Core::AnonymousBuffer m_theme;
     Web::DevicePixelSize m_viewport_size;
+
+    // Whether a user sees the headless views that the view opens for windows and tabs, and the view itself unless a
+    // subclass knows better.
+    IsShownToAUser m_is_shown_to_a_user { IsShownToAUser::Yes };
 
     Web::PendingDialog m_pending_dialog { Web::PendingDialog::None };
     Optional<Utf16String> m_pending_prompt_text;
