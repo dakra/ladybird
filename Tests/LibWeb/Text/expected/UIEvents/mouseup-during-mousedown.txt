@@ -1,0 +1,6 @@
+selected text: ""
+focused: field
+selected in the field: 0
+slider follows the pointer: false
+selected after a release on blur: ""
+selects after that: true

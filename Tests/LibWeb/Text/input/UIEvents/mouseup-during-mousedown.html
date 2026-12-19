@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<style>
+    * {
+        margin: 0;
+        padding: 0;
+    }
+    body > * {
+        box-sizing: border-box;
+        display: block;
+        width: 200px;
+        height: 50px;
+    }
+</style>
+<div id="text">some text to select</div>
+<input id="field" value="some text to select">
+<input id="slider" type="range" min="0" max="200" value="0">
+<script src="../include.js"></script>
+<script>
+    test(() => {
+        // A release is handled during the press when a listener of the press waits in a dialog.
+        let release = null;
+        document.addEventListener("mousedown", () => {
+            if (release)
+                internals.mouseUp(...release);
+        });
+
+        function pressAndMove(y) {
+            release = [20, y];
+            internals.mouseDown(20, y);
+            release = null;
+            internals.mouseMove(150, y);
+        }
+
+        pressAndMove(10);
+        println(`selected text: "${getSelection().toString()}"`);
+
+        pressAndMove(75);
+        println(`focused: ${document.activeElement.id}`);
+        println(`selected in the field: ${field.selectionEnd - field.selectionStart}`);
+
+        pressAndMove(125);
+        const value = slider.value;
+        internals.mouseMove(50, 125);
+        println(`slider follows the pointer: ${slider.value !== value}`);
+
+        // So is one that comes when the press has moved the focus, and a listener of that waits.
+        field.focus();
+        field.addEventListener("blur", () => internals.mouseUp(2, 10), { once: true });
+        internals.mouseDown(2, 10);
+        internals.mouseMove(150, 10);
+        println(`selected after a release on blur: "${getSelection().toString()}"`);
+
+        // The next press selects as any does.
+        internals.mouseDown(2, 10);
+        internals.mouseMove(150, 10);
+        internals.mouseUp(150, 10);
+        println(`selects after that: ${getSelection().toString().length > 0}`);
+    });
+</script>

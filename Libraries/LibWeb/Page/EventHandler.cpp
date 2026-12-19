@@ -530,8 +530,12 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     if (dispatch_result != PointerEventDispatchResult::RunDefaultActions)
         return EventResult::Cancelled;
 
+    // NB: The press is over by now if its release was handled while a listener of it waited in a dialog. Nothing would
+    //     end a drag that begins then.
+    auto press_is_over = !m_mousedown_visual_viewport_position.has_value();
+
     if (!is_context_menu_trigger)
-        m_mousedown_target_is_drag_candidate = button == UIEvents::MouseButton::Primary && !((modifiers & UIEvents::KeyModifier::Mod_Alt) && node->enclosing_link_element());
+        m_mousedown_target_is_drag_candidate = !press_is_over && button == UIEvents::MouseButton::Primary && !((modifiers & UIEvents::KeyModifier::Mod_Alt) && node->enclosing_link_element());
 
     // NB: Dispatching an event may have disturbed the world.
     if (m_navigable->active_document() != document)
@@ -540,7 +544,7 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     auto& pressed_node = dispatched_pointer_down.pointer_capture_target ? *dispatched_pointer_down.pointer_capture_target : *node;
 
     // NB: A press of a locked pointer starts no slider drag either.
-    if (!pressed_on_chrome && !press_is_locked) {
+    if (!pressed_on_chrome && !press_is_locked && !press_is_over) {
         m_mouse_pointer.start_slider_drag_for_press(pressed_node, coordinates.viewport_position, button, modifiers);
         if (m_navigable->active_document() != document)
             return EventResult::Accepted;
@@ -2732,6 +2736,13 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
     input.pressed_node = &pressed_node;
     input.press_is_drag_candidate = m_mousedown_target_is_drag_candidate;
     [[maybe_unused]] auto outcome = run_mouse_selection_step(document, DOM::RustFFI::MouseSelectionStep::Press, input);
+
+    // NB: The release may have been handled while a listener of the press, or of the focus that it moved, waited in a
+    //     dialog. Nothing would end the selection then.
+    if (!m_mousedown_visual_viewport_position.has_value()) {
+        stop_updating_selection();
+        return;
+    }
 #if defined(AK_OS_MACOS)
     if (outcome.preserved)
         m_mousedown_preserved_selection = true;
