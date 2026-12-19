@@ -14,6 +14,15 @@ client that shows them, and the server can run on another machine, reached over 
 the same server. The protocol is described in
 [plans/01-protocol.md](https://github.com/dakra/ladybird.el/blob/main/plans/01-protocol.md) of ladybird.el.
 
+A [release](https://github.com/dakra/zweipunkt/releases) has an archive for macOS 14.4 or later on arm64 and one for
+Linux on x86_64 with glibc 2.39 or later, as in Ubuntu 24.04. Unpack it anywhere and start `bin/zweipunkt` in it.
+
+- Linux needs the package `ca-certificates` for https pages, and the library `libpipewire-0.3.so.0` for the camera.
+- macOS refuses to start programs from an archive that a browser fetched, as they are not notarized.
+  `xattr -dr com.apple.quarantine DIRECTORY` lifts that. An archive fetched with `curl` is not affected.
+
+To build it instead:
+
 ```bash
 git clone --branch zweipunkt https://github.com/dakra/zweipunkt
 cd zweipunkt
@@ -25,6 +34,7 @@ macOS. It can be started through a symbolic link.
 
 See the [build instructions](Documentation/BuildInstructionsLadybird.md) for the dependencies, and the
 [README of ladybird.el](https://github.com/dakra/ladybird.el#readme) for using it from Emacs.
+[UI/Zweipunkt/RELEASING.md](UI/Zweipunkt/RELEASING.md) tells how a release is made.
 
 This fork is not affiliated with the Ladybird project. The branch is rebased onto upstream from time to time. Please
 report problems with zweipunkt [to ladybird.el](https://github.com/dakra/ladybird.el/issues), not upstream.

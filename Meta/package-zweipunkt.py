@@ -9,6 +9,9 @@
 The archive holds one directory with zweipunkt, its helper processes, the libraries and resources they need and the
 licence notices. The build has to be one of zweipunkt alone. It is only read.
 
+With --sources there is a second archive, with the source code of the libraries under the LGPL and, on Linux, of those
+from Debian packages. It needs the target third_party_sources and, on Linux, source packages in the sources of apt.
+
     Meta/ladybird.py vcpkg --preset Distribution
     cmake --preset Distribution -C UI/Zweipunkt/standalone.cmake
     ninja -C Build/distribution zweipunkt
@@ -40,9 +43,13 @@ LINUX_SYSTEM_LIBRARIES = re.compile(
 
 BUNDLE_IDENTIFIER = "io.github.dakra.zweipunkt"
 
+RELEASE_URL = "https://github.com/dakra/zweipunkt/releases/tag/v{version}"
 
-def run(*command: str | Path) -> str:
-    result = subprocess.run([str(argument) for argument in command], capture_output=True, text=True)
+
+def run(*command: str | Path, directory: Path | None = None) -> str:
+    result = subprocess.run(
+        [str(argument) for argument in command], capture_output=True, text=True, cwd=directory, check=False
+    )
     if result.returncode != 0:
         sys.exit(f"error: {' '.join(map(str, command))}: {result.stderr.strip()}")
     return result.stdout
@@ -56,7 +63,7 @@ def linked_libraries(binary: Path) -> list[str]:
     return [name for name in names if name not in own_name and not name.startswith(("/usr/lib/", "/System/Library/"))]
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def linux_loader_paths(binary: Path) -> dict[str, str]:
     return dict(re.findall(r"^\s+(\S+) => (/\S+)", run("ldd", binary), re.MULTILINE))
 
@@ -151,19 +158,47 @@ def write_property_list(path: Path, version: str, minimum_system_version: str) -
     path.write_bytes(plistlib.dumps(properties))
 
 
-def copy_notices_of_packages(libraries: list[Path], destination: Path) -> None:
-    """Copy the licence notices of the libraries that come from Debian packages of the build system.
+def packages_of_libraries(libraries: list[Path]) -> list[str]:
+    """The Debian packages of the build system that the libraries come from."""
+    return sorted({run("dpkg", "-S", library.resolve()).split(":")[0] for library in libraries})
+
+
+def copy_notices_of_packages(packages: list[str], destination: Path) -> None:
+    """Copy the licence notices of Debian packages.
 
     They name the files of licences that are in all of Debian's systems, which are copied too.
     """
     common_licenses = Path("/usr/share/common-licenses")
-    for library in libraries:
-        owners = run("dpkg", "-S", library.resolve())
-        package = owners.split(":")[0]
+    for package in packages:
         (destination / common_licenses.name).mkdir(parents=True, exist_ok=True)
         notice = Path(shutil.copyfile(f"/usr/share/doc/{package}/copyright", destination / f"{package}.txt"))
         for name in re.findall(rf"{common_licenses}/([\w.+-]*\w)", notice.read_text(errors="replace")):
             shutil.copyfile(common_licenses / name, destination / common_licenses.name / name)
+
+
+def write_note_on_sources(path: Path, version: str, archive: Path) -> None:
+    path.write_text(
+        "The source code of zweipunkt is at\n\n"
+        f"    {RELEASE_URL.format(version=version)}\n\n"
+        f"The archive {archive.name} there has that of the libraries under the GNU\n"
+        "Lesser General Public License and of those in the directory licenses, if there is one. That of each Rust crate in\n"
+        "LICENSES.txt is at\n\n"
+        "    https://crates.io/crates/NAME/VERSION\n\n"
+        "zweipunkt contains the Public Suffix List, which is under the Mozilla Public License 2.0. Its source is at\n\n"
+        "    https://github.com/publicsuffix/list\n"
+    )
+
+
+def pack_sources(archive: Path, build: Path, packages: list[str], scratch: Path) -> None:
+    """Pack the source code of the vcpkg ports under the LGPL and of the Debian packages."""
+    directory = scratch / archive.stem
+    directory.mkdir()
+    shutil.copy(build / "third-party-sources.tar", directory)
+    if packages:
+        wanted = run("dpkg-query", "-W", "-f", "${source:Package}=${source:Version}\n", *packages).split()
+        run("apt-get", "source", "--download-only", *sorted(set(wanted)), directory=directory)
+    with tarfile.open(archive, "w") as tar:
+        tar.add(directory, directory.name, filter=without_owner)
 
 
 def verify(root: Path, programs: list[Path], libraries: list[Path], build: Path) -> None:
@@ -196,6 +231,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("build", type=Path, help="the directory of a finished build")
     parser.add_argument("output", type=Path, help="the directory to write the archive to")
+    parser.add_argument("--sources", action="store_true", help="also pack the source code of libraries")
     parser.add_argument("--patchelf", default="patchelf", help="the program patchelf, which Linux needs")
     arguments = parser.parse_args()
     build = arguments.build.resolve()
@@ -208,6 +244,8 @@ def main() -> None:
         sys.exit(f"error: no program {arguments.patchelf}")
     if cache.get("LADYBIRD_BASELINE_CPU_TARGET") != "ON":
         print("warning: this build is for the processor of this machine; use the preset Distribution", file=sys.stderr)
+    if arguments.sources and not (build / "third-party-sources.tar").exists():
+        sys.exit(f"error: the target third_party_sources is not built in {build}")
     if MACOS:
         built_contents = build / "bin" / "Zweipunkt.app" / "Contents"
         built_programs = sorted((built_contents / "MacOS").iterdir())
@@ -249,21 +287,29 @@ def main() -> None:
         shutil.copytree(built_resources, resources)
         shutil.copy(source / "LICENSE", root)
         shutil.copy(build / "LICENSES.txt", root)
+        sources = arguments.output / f"{name}-sources.tar"
+        if arguments.sources:
+            write_note_on_sources(root / "SOURCES.txt", version, sources)
 
         for binary in programs + libraries:
             make_relocatable(binary, binary in programs, arguments.patchelf)
+        packages = []
         if MACOS:
             minimum_system_version = re.findall(r"^\s+minos (\S+)", run("otool", "-l", programs[0]), re.MULTILINE)[0]
             write_property_list(app / "Contents" / "Info.plist", version, minimum_system_version)
             sign(app, build, programs, libraries, scratch)
         else:
             system_libraries = [path for path in built_libraries.values() if not path.is_relative_to(build)]
-            copy_notices_of_packages(system_libraries, root / "licenses")
+            packages = packages_of_libraries(system_libraries)
+            copy_notices_of_packages(packages, root / "licenses")
         verify(root, programs, libraries, build)
 
         archive = arguments.output / f"{name}.tar.xz"
         with tarfile.open(archive, "w:xz") as tar:
             tar.add(root, name, filter=without_owner)
+        if arguments.sources:
+            pack_sources(sources, build, packages, scratch)
+            print(f"{sources}: {os.path.getsize(sources) >> 20} MiB")
         unpacked = sum(path.lstat().st_size for path in root.rglob("*") if path.is_file() and not path.is_symlink())
 
     print(f"{archive}: {os.path.getsize(archive) >> 20} MiB, {unpacked >> 20} MiB unpacked, "
