@@ -257,8 +257,8 @@ private:
         String obstacle {};
         // What lies over an element that is covered, when the page told it.
         Optional<String> covered_by {};
-        // The views that the page has opened since the click was sent or the dialog answered, and why it got no view
-        // for a window.
+        // The views that the page has opened since the click or the fill was sent or the dialog answered, and why it got
+        // no view for a window.
         Vector<u32> opened {};
         Optional<String> popup_blocked {};
         // The downloads that the page has begun since then, or since a wait_for_load came, for which the answer to a
@@ -621,8 +621,8 @@ private:
     u64 m_next_ref { 1 };
     u64 keep_refs_for_answer(ElementRequest&, u64 count);
     void did_give_refs(ElementRequest::RunOfRefs, u64 next_ref);
-    // What a click or a dialog_closed still waited for when a dialog held the page up and it was answered: its click,
-    // or none when the page had reported it, with what the page has reported since, and the load and the requests
+    // What a click, a fill or a dialog_closed still waited for when a dialog held the page up and it was answered: its
+    // click, or none when the page had reported it, with what the page has reported since, and the load and the requests
     // after it. The dialog_closed of a control connection that answers the dialog goes on waiting for it.
     struct HeldUpWait {
         u64 dialog { 0 };

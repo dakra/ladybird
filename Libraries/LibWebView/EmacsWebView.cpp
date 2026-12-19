@@ -2742,14 +2742,15 @@ void EmacsWebView::did_finish_hint_activation(WebContentPage& page, u64 request_
 }
 
 // What a message did to the page before it waited, for the error that tells what did not follow.
-static StringView what_was_done(StringView type)
+static StringView what_was_done(auto const& element)
 {
+    auto const& type = element.type;
     if (type == "click"sv)
         return "the click was made"sv;
     if (type == "press"sv)
         return "the key was pressed"sv;
     if (type == "fill"sv)
-        return "the text was typed"sv;
+        return element.keys.is_empty() ? "the field was filled"sv : "the text was typed"sv;
     if (type == "history"sv)
         return "the step through the history was made"sv;
     if (type == "dialog_closed"sv)
@@ -2852,6 +2853,12 @@ static bool has_acted_on_the_page(auto const& element)
     return element.click != 0 || element.awaits_load || element.type == "dialog_closed"sv;
 }
 
+// Whether the page was told to fill a field and has yet to say that it has, or what is in the way.
+static bool is_being_filled(auto const& element)
+{
+    return element.type == "fill"sv && !element.awaits_load && element.loads_before.has_value();
+}
+
 // The name of a download that the answer waits for, which one to a control connection does.
 Optional<String> EmacsWebView::download_under_way(ElementRequest const& element) const
 {
@@ -2897,8 +2904,16 @@ void EmacsWebView::fail_requests_that_a_dialog_holds_up()
         if (element.question != 0 && !element.outline.has_value() && !has_acted_on_the_page(element) && EmacsServer::control_connection_of(element.request).has_value())
             asked.append(id);
     }
-    for (auto id : asked)
+    for (auto id : asked) {
+        // The page goes on with a fill whose handler opened the dialog once that is closed, and the dialog_closed waits
+        // for what it begins.
+        auto const& element = m_element_requests.find(id)->value;
+        if (auto dialog = *dialog_that_holds_the_page_up(); is_being_filled(element) && (!m_held_up_wait.has_value() || m_held_up_wait->dialog != dialog)) {
+            m_held_up_wait = HeldUpWait { dialog, 0, {}, {}, element.loads_before, element.requests_before };
+            m_held_up_wait->input_page = element.asked;
+        }
         finish_element_request(id, MUST(String::from_utf8(dialog_in_the_way)));
+    }
 }
 
 void EmacsWebView::ask_about_element(u64 id)
@@ -2940,7 +2955,7 @@ void EmacsWebView::ask_about_element(u64 id)
                 if (is_wait_for_load)
                     finish_element_request(id, wire_formatted("the page could not be loaded: {}", *error));
                 else
-                    finish_element_request(id, wire_formatted("{}, but the page could not be loaded: {}", what_was_done(element.type), *error));
+                    finish_element_request(id, wire_formatted("{}, but the page could not be loaded: {}", what_was_done(element), *error));
                 return;
             }
             finish_element_request(id, {}, is_wait_for_load ? response_status() : Optional<u16> {});
@@ -3066,6 +3081,14 @@ void EmacsWebView::act_on_element_of(ElementRequest& element, WebContentPage& as
         action = "ready"_string;
     else if (element.type == "fill"sv && !element.keys.is_empty())
         action = "type"_string;
+    // NB: What the page begins with the text can be told before its answer.
+    if (element.type == "fill"sv) {
+        element.loads_before = element.finds ? Optional<u64> {} : m_loads_begun;
+        element.requests_before = m_network_request_count;
+        element.opened.clear();
+        element.downloads.clear();
+        element.popup_blocked = {};
+    }
     auto text = element.finds ? Utf16String {} : Utf16String::from_utf8(element.text);
     auto first_new_ref = action.is_one_of("click"sv, "hover"sv) ? keep_refs_for_answer(element, refs_for_a_cover) : 0;
     asked.async_act_on_element(element.question, move(action), selector.value_or({}), element.ref, move(text), {}, hidden_frames_of(element, asked), first_new_ref);
@@ -3335,8 +3358,16 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
             return;
         }
     }
-    if (status == "done"sv && element.type.is_one_of("wait_for"sv, "fill"sv, "hover"sv)) {
+    if (status == "done"sv && element.type.is_one_of("wait_for"sv, "hover"sv)) {
         finish_element_request(*id, {});
+        return;
+    }
+    // NB: The page has had the events of the fill, and a script can ask the network for something a task later.
+    if (status == "done"sv && element.type == "fill"sv) {
+        element.input_page = page;
+        element.awaits_load = true;
+        element.settles_again = true;
+        ask_about_element(*id);
         return;
     }
     // A fill with keys has its text typed once the field has the focus and all of its text is selected.
@@ -3455,7 +3486,7 @@ void EmacsWebView::element_request_timed_out(u64 id)
             : wire_formatted("the dialog was closed, but the click that it held up was not over within {} ms", milliseconds);
     } else if (element.input != 0) {
         if (element.type.is_one_of("press"sv, "fill"sv))
-            error = wire_formatted("{}, but the page was not done with it after {} ms", what_was_done(element.type), milliseconds);
+            error = wire_formatted("{}, but the page was not done with it after {} ms", what_was_done(element), milliseconds);
         else
             error = wire_formatted("the dialog was closed, but the page was not done with the key that it held up after {} ms", milliseconds);
     } else if (element.awaits_tasks) {
@@ -3463,9 +3494,9 @@ void EmacsWebView::element_request_timed_out(u64 id)
     } else if (auto download = download_under_way(element); download.has_value()) {
         error = element.type == "wait_for_load"sv
             ? wire_formatted("the download of {} was not over after {} ms", *download, milliseconds)
-            : wire_formatted("{}, but the download of {} was not over after {} ms", what_was_done(element.type), *download, milliseconds);
+            : wire_formatted("{}, but the download of {} was not over after {} ms", what_was_done(element), *download, milliseconds);
     } else if (element.awaits_load) {
-        error = wire_formatted("{}, but the page still loads after {} ms", what_was_done(element.type), milliseconds);
+        error = wire_formatted("{}, but the page still loads after {} ms", what_was_done(element), milliseconds);
     } else if (!element.obstacle.is_empty()) {
         error = wire_formatted("{}, after {} ms", element_error(element, element.obstacle), milliseconds);
     } else {
@@ -3505,7 +3536,7 @@ void EmacsWebView::finish_element_request(u64 id, Optional<String> error, Option
 void EmacsWebView::did_open_view(u32 view)
 {
     for (auto& [id, element] : m_element_requests) {
-        if (has_acted_on_the_page(element))
+        if (has_acted_on_the_page(element) || is_being_filled(element))
             element.opened.append(view);
     }
 }
@@ -3513,7 +3544,7 @@ void EmacsWebView::did_open_view(u32 view)
 void EmacsWebView::did_begin_download(u64 download)
 {
     for (auto& [id, element] : m_element_requests) {
-        if (has_acted_on_the_page(element) || element.type == "wait_for_load"sv)
+        if (has_acted_on_the_page(element) || is_being_filled(element) || element.type == "wait_for_load"sv)
             element.downloads.append(download);
     }
 }
@@ -3521,7 +3552,7 @@ void EmacsWebView::did_begin_download(u64 download)
 void EmacsWebView::did_refuse_window(String reason)
 {
     for (auto& [id, element] : m_element_requests) {
-        if (has_acted_on_the_page(element))
+        if (has_acted_on_the_page(element) || is_being_filled(element))
             element.popup_blocked = reason;
     }
 }
