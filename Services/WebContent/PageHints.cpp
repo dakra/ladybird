@@ -11,10 +11,12 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf8View.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/NodeList.h>
+#include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
@@ -26,6 +28,8 @@
 #include <LibWeb/HTML/HTMLLabelElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/HTMLSlotElement.h>
+#include <LibWeb/HTML/HTMLSlotElementInlines.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -351,18 +355,115 @@ static CSSPixelRect bounding_client_rect_of(Web::DOM::Element const& element)
     return rect;
 }
 
+void for_each_flat_tree_child(Web::DOM::Node& node, Function<void(Web::DOM::Node&)> const& callback)
+{
+    if (auto* element = as_if<Web::DOM::Element>(node)) {
+        if (auto shadow_root = element->shadow_root(); shadow_root && !shadow_root->is_user_agent_internal()) {
+            shadow_root->for_each_child([&](Web::DOM::Node& child) {
+                callback(child);
+                return IterationDecision::Continue;
+            });
+            return;
+        }
+        if (auto* slot = as_if<Web::HTML::HTMLSlotElement>(*element)) {
+            Web::HTML::assign_slottables_if_needed(*slot);
+            if (auto assigned = Web::HTML::assigned_nodes_internal(*slot); !assigned.is_empty()) {
+                for (auto const& assigned_node : assigned)
+                    callback(*assigned_node);
+                return;
+            }
+        }
+    }
+    node.for_each_child([&](Web::DOM::Node& child) {
+        callback(child);
+        return IterationDecision::Continue;
+    });
+}
+
+static Vector<CSSPixelRect> own_client_rects_of(Web::DOM::Element const& element)
+{
+    Vector<CSSPixelRect> rects;
+    Web::DOM::RustFFI::rust_dom_element_client_rects(&element, &rects, [](void* rects, CSSPixelRect rect) { static_cast<Vector<CSSPixelRect>*>(rects)->append(rect); });
+    return rects;
+}
+
+static bool has_one_that_is_not_empty(Vector<CSSPixelRect> const& rects)
+{
+    return any_of(rects, [](auto const& rect) { return !rect.is_empty(); });
+}
+
+bool has_a_box(Web::DOM::Element const& element)
+{
+    return has_one_that_is_not_empty(own_client_rects_of(element));
+}
+
+bool is_transparent(Web::DOM::Element const& element)
+{
+    auto const* effects = element.style_group<Web::CSS::ComputedValues::EffectsValues>();
+    return effects && effects->opacity == 0 && !element.has_display_contents();
+}
+
+// NB: The overflow of the document element and of the body is that of the viewport.
+static bool clips_what_is_in_it(Web::DOM::Element const& element, Web::CSS::ComputedValues const& style)
+{
+    if (element.is_document_element() || &element == element.document().body())
+        return false;
+    auto bits = style.reset_bits();
+    return Web::CSS::overflow_x_from_reset_bits(bits) != Web::CSS::Overflow::Visible || Web::CSS::overflow_y_from_reset_bits(bits) != Web::CSS::Overflow::Visible;
+}
+
+static void add_client_rects_of(Web::DOM::Text& text, Vector<CSSPixelRect>& rects, GC::Ptr<Web::DOM::Range>& range)
+{
+    // NB: The space between two elements is nothing that shows.
+    if (text.data().is_ascii_whitespace())
+        return;
+    // NB: A document keeps track of each of its ranges until that is collected, so one is used for all texts.
+    if (!range)
+        range = Web::DOM::Range::create(text.document());
+    MUST(range->set_start(text, 0));
+    MUST(range->set_end(text, text.length()));
+    Web::DOM::RustFFI::rust_dom_range_client_rects(range.ptr(), &rects, [](void* rects, Web::DOM::RustFFI::ClientRect rect) {
+        static_cast<Vector<CSSPixelRect>*>(rects)->empend(CSSPixels::nearest_value_for(rect.x), CSSPixels::nearest_value_for(rect.y), CSSPixels::nearest_value_for(rect.width), CSSPixels::nearest_value_for(rect.height));
+    });
+}
+
+static void add_client_rects_of(Web::DOM::Element& element, Vector<CSSPixelRect>& rects, GC::Ptr<Web::DOM::Range>& range)
+{
+    // NB: This is false for an element without a box too, and brings the style up to date.
+    auto is_visible = element.check_visibility({ .visibility_property = true });
+    auto style = element.computed_style();
+    if (!style || (!is_visible && !element.has_display_contents()))
+        return;
+    if (is_visible) {
+        auto own_rects = own_client_rects_of(element);
+        if (has_one_that_is_not_empty(own_rects) || clips_what_is_in_it(element, *style)) {
+            rects.extend(move(own_rects));
+            return;
+        }
+    }
+    for_each_flat_tree_child(element, [&](Web::DOM::Node& child) {
+        if (auto* child_element = as_if<Web::DOM::Element>(child)) {
+            if (!is_transparent(*child_element))
+                add_client_rects_of(*child_element, rects, range);
+        } else if (auto* text = as_if<Web::DOM::Text>(child); text && style->visibility() != Web::CSS::Visibility::Hidden) {
+            add_client_rects_of(*text, rects, range);
+        }
+    });
+}
+
 Vector<CSSPixelRect> client_rects_of(Web::DOM::Element& element)
 {
-    if (!element.has_display_contents()) {
-        Vector<CSSPixelRect> rects;
-        Web::DOM::RustFFI::rust_dom_element_client_rects(&element, &rects, [](void* rects, CSSPixelRect rect) { static_cast<Vector<CSSPixelRect>*>(rects)->append(rect); });
-        return rects;
-    }
     Vector<CSSPixelRect> rects;
-    for (auto* child = element.first_child(); child; child = child->next_sibling()) {
-        if (auto* child_element = as_if<Web::DOM::Element>(child))
-            rects.extend(client_rects_of(*child_element));
-    }
+    GC::Ptr<Web::DOM::Range> range;
+    add_client_rects_of(element, rects, range);
+    return rects;
+}
+
+Vector<CSSPixelRect> client_rects_of(Web::DOM::Text& text)
+{
+    Vector<CSSPixelRect> rects;
+    GC::Ptr<Web::DOM::Range> range;
+    add_client_rects_of(text, rects, range);
     return rects;
 }
 
@@ -432,7 +533,7 @@ static Optional<HitPoint> hit_point_of(Web::Page& page, Web::HTML::LocalNavigabl
                 if (!visible.contains(point))
                     continue;
                 auto hit = Web::node_hit_from_local_root(root, point);
-                if (hit && target.is_shadow_including_inclusive_ancestor_of(*hit))
+                if (hit && Web::is_in_flat_tree_of(target, *hit))
                     return HitPoint { point, *label_position };
             }
         }
@@ -587,7 +688,7 @@ static void drop_redundant(Vector<Found>& found)
 
     HashTable<Web::DOM::Node const*> containing_another;
     for (auto const& item : found) {
-        for (auto const* ancestor = item.element->parent_or_shadow_host(); ancestor; ancestor = ancestor->parent_or_shadow_host())
+        for (auto const* ancestor = item.element->flat_tree_parent(); ancestor; ancestor = ancestor->flat_tree_parent())
             containing_another.set(ancestor);
     }
     found.remove_all_matching([&](Found const& item) {

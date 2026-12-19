@@ -42,9 +42,19 @@ JsonValue prepare_activation(Web::Page&, Web::UniqueNodeID);
 void guard_click(Web::Page&, u64 request_id, Optional<Web::UniqueNodeID> element, Optional<Web::HTML::CrossProcessId> frame, Optional<Web::HTML::CrossProcessId> root, Vector<u64> event_ids, Function<void(bool clicked)> on_finish);
 void cancel_click(Web::Page&, u64 request_id);
 
-// The boxes of an element, in its document's viewport. An element with `display: contents` has none of its own, and
-// shows as the boxes of its children.
+// Calls a function with each node that is in a node in the flat tree, without what the browser put in an element.
+void for_each_flat_tree_child(Web::DOM::Node&, Function<void(Web::DOM::Node&)> const&);
+// Whether an element has a box of its own that is not empty.
+bool has_a_box(Web::DOM::Element const&);
+// Whether an element that has a box has an opacity of 0.
+bool is_transparent(Web::DOM::Element const&);
+// The boxes that an element shows as, in its document's viewport: its own, or, when it has none that is not empty, those
+// of what is in it and is not transparent. That is so for an element with `display: contents`, which has no box, and for
+// one with nothing in it but what is positioned or floats. One that clips what is in it shows nothing without a box, and
+// one whose box `visibility` hides does not show.
 Vector<Web::CSSPixelRect> client_rects_of(Web::DOM::Element&);
+// The boxes of a text, in its document's viewport: none for the space between two elements.
+Vector<Web::CSSPixelRect> client_rects_of(Web::DOM::Text&);
 // The local roots of the page in this process. The documents that the process hosts for the page are those of the roots
 // and of their frames in this process.
 Vector<GC::Root<Web::HTML::LocalNavigable>> local_roots(Web::Page&);

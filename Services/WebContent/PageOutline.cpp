@@ -25,8 +25,6 @@
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
-#include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLSlotElementInlines.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HTMLUnknownElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -126,34 +124,6 @@ static bool is_listed_beside_the_tree(Web::DOM::Element const& element)
     return !first_is_one_of(element.role_or_default(), Web::ARIA::Role::none, Web::ARIA::Role::presentation);
 }
 
-// Calls a function with each node that the tree takes for what is in a node: those of the flat tree, without what the
-// browser put in an element.
-template<typename Callback>
-static void for_each_flat_tree_child(Web::DOM::Node& node, Callback callback)
-{
-    if (auto* element = as_if<Web::DOM::Element>(node)) {
-        if (auto shadow_root = element->shadow_root(); shadow_root && !shadow_root->is_user_agent_internal()) {
-            shadow_root->for_each_child([&](Web::DOM::Node& child) {
-                callback(child);
-                return IterationDecision::Continue;
-            });
-            return;
-        }
-        if (auto* slot = as_if<Web::HTML::HTMLSlotElement>(*element)) {
-            Web::HTML::assign_slottables_if_needed(*slot);
-            if (auto assigned = Web::HTML::assigned_nodes_internal(*slot); !assigned.is_empty()) {
-                for (auto const& assigned_node : assigned)
-                    callback(*assigned_node);
-                return;
-            }
-        }
-    }
-    node.for_each_child([&](Web::DOM::Node& child) {
-        callback(child);
-        return IterationDecision::Continue;
-    });
-}
-
 // The nodes of the tree of a document, with a node for each element beside the tree that the outline lists, and for
 // the element that the outline is of. Such a node is in the node of what its element is in, where the element is among
 // what that has in it, and has in it the nodes of what is in the element. A node comes before what is in it.
@@ -183,7 +153,7 @@ static Vector<NodeData> nodes_of(Web::DOM::Document& document, GC::Ptr<Web::DOM:
     Vector<i64> above_of;
     auto visit_what_is_in = [&](Web::DOM::Node& node, i64 above) {
         auto first = to_visit.size();
-        for_each_flat_tree_child(node, [&](Web::DOM::Node& child) {
+        PageHints::for_each_flat_tree_child(node, [&](Web::DOM::Node& child) {
             to_visit.append(child);
             above_of.append(above);
         });

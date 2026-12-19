@@ -6,10 +6,14 @@
 
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Node.h>
+#include <LibWeb/DOM/Range.h>
+#include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/GuardedClick.h>
 #include <LibWeb/Page/Page.h>
@@ -122,6 +126,23 @@ GC::Ptr<DOM::Node> node_hit_from_local_root(HTML::LocalNavigable& root, CSSPixel
     return root.event_handler().target_node_for_mouse_position(visual_viewport_position);
 }
 
+bool is_in_flat_tree_of(DOM::Node const& element, DOM::Node const& node)
+{
+    for (auto const* around = &node; around; around = around->flat_tree_parent()) {
+        if (around == &element)
+            return true;
+    }
+    return false;
+}
+
+void scroll_text_into_view(DOM::Text& text)
+{
+    auto& document = text.document();
+    auto range = DOM::Range::create(text, 0, text, text.length());
+    document.update_layout(DOM::UpdateLayoutReason::ElementScrollIntoView);
+    DOM::web_dom_scroll_into_view(nullptr, range.ptr(), Bindings::ScrollBehavior::Instant, Bindings::ScrollLogicalPosition::Center, Bindings::ScrollLogicalPosition::Center, DOM::ScrollIntoViewMode::IfNeeded);
+}
+
 static bool hits_target(GuardedClick const& click, DOM::Node const* hit)
 {
     if (!hit)
@@ -129,7 +150,7 @@ static bool hits_target(GuardedClick const& click, DOM::Node const* hit)
     return click.target.visit(
         [&](UniqueNodeID element_id) {
             auto const* element = DOM::Node::from_unique_id(element_id);
-            return element && element->is_shadow_including_inclusive_ancestor_of(*hit);
+            return element && is_in_flat_tree_of(*element, *hit);
         },
         [&](HTML::CrossProcessId frame_id) {
             auto const* container = as_if<HTML::NavigableContainer>(*hit);

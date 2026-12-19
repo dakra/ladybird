@@ -15,6 +15,7 @@
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
@@ -49,13 +50,11 @@ static GC::Ptr<Web::HTML::NavigableContainer> frame_around(Web::DOM::Element con
     return navigable ? navigable->container() : nullptr;
 }
 
-// An element shows when it has a box that is not empty, and is not hidden by `visibility`. One in a frame shows when
-// the frame does too.
+// An element shows when it has a box that is not empty, or something in it has that it does not clip, and is not hidden
+// by `visibility` (PageHints::client_rects_of()). One in a frame shows when the frame does too.
 static bool shows(Web::DOM::Element& element)
 {
     for (GC::Ptr<Web::DOM::Element> shown = element; shown; shown = frame_around(*shown)) {
-        if (!shown->check_visibility({ .visibility_property = true }))
-            return false;
         if (!any_of(PageHints::client_rects_of(*shown), [](auto const& rect) { return !rect.is_empty(); }))
             return false;
     }
@@ -338,6 +337,28 @@ enum class InLocalRoot : u8 {
     Yes,
 };
 
+// Scrolls an element into view in its document, or, for one without a box, the first thing in it that shows. Returns
+// whether something shows.
+static bool scroll_into_view_in_document(Web::DOM::Element& element)
+{
+    if (PageHints::has_a_box(element)) {
+        Web::DOM::scroll_element_into_view(element, Web::Bindings::ScrollBehavior::Instant, Web::Bindings::ScrollLogicalPosition::Center, Web::Bindings::ScrollLogicalPosition::Center, Web::DOM::ScrollIntoViewMode::IfNeeded);
+        return true;
+    }
+    auto is_done = false;
+    PageHints::for_each_flat_tree_child(element, [&](Web::DOM::Node& child) {
+        if (is_done)
+            return;
+        if (auto* child_element = as_if<Web::DOM::Element>(child)) {
+            is_done = !PageHints::is_transparent(*child_element) && shows(*child_element) && scroll_into_view_in_document(*child_element);
+        } else if (auto* text = as_if<Web::DOM::Text>(child); text && any_of(PageHints::client_rects_of(*text), [](auto const& rect) { return !rect.is_empty(); })) {
+            Web::scroll_text_into_view(*text);
+            is_done = true;
+        }
+    });
+    return is_done;
+}
+
 // Scrolls the element into view, and each frame of this process that it is in: in the documents of the frames, and in
 // that of their local root if asked to.
 static void scroll_into_view(Web::DOM::Element& element, InLocalRoot in_local_root = InLocalRoot::Yes)
@@ -345,7 +366,7 @@ static void scroll_into_view(Web::DOM::Element& element, InLocalRoot in_local_ro
     for (GC::Ptr<Web::DOM::Element> scrolled = element; scrolled; scrolled = frame_around(*scrolled)) {
         if (in_local_root == InLocalRoot::No && !frame_around(*scrolled))
             break;
-        Web::DOM::scroll_element_into_view(*scrolled, Web::Bindings::ScrollBehavior::Instant, Web::Bindings::ScrollLogicalPosition::Center, Web::Bindings::ScrollLogicalPosition::Center, Web::DOM::ScrollIntoViewMode::IfNeeded);
+        scroll_into_view_in_document(*scrolled);
     }
 }
 
@@ -374,8 +395,8 @@ static bool fills_most_of(Web::CSSPixelRect const& rect, Web::CSSPixelRect const
     return rect.width() * 4 >= whole.width() * 3 && rect.height() * 4 >= whole.height() * 3;
 }
 
-// What a node that a mouse event hits is in, up to what a covered element is in too. What does not show is left out,
-// as is what the browser put in an element.
+// What a node that a mouse event hits is in, up to what a covered element is in too. What does not show or has no box
+// is left out, as is what the browser put in an element.
 struct AroundHit {
     GC::Ptr<Web::DOM::Element> innermost {};
     GC::Ptr<Web::DOM::Element> outermost {};
@@ -393,7 +414,7 @@ static AroundHit around_hit(Web::DOM::Node& hit, Web::DOM::Element const& covere
         element = hit.flat_tree_parent_element();
     for (; element && !around_covered.contains(element.ptr()); element = element_around(*element)) {
         auto shadow_root = element->containing_shadow_root();
-        if ((shadow_root && shadow_root->is_user_agent_internal()) || !shows(*element))
+        if ((shadow_root && shadow_root->is_user_agent_internal()) || !PageHints::has_a_box(*element) || !shows(*element))
             continue;
         if (!around.innermost)
             around.innermost = element;
@@ -572,7 +593,7 @@ JsonValue act(Web::Page& page, StringView action, Utf16String const& selector, O
         found.set("node"sv, element->unique_id().value());
         if (auto navigable = element->document().navigable()) {
             auto root = PageHints::name_of_root(page, navigable->local_root());
-            found.set("in_frame"sv, !navigable->is_local_root() || !root.is_null());
+            found.set("by_boxes"sv, !navigable->is_local_root() || !root.is_null() || !PageHints::has_a_box(*element));
             found.set("navigable"sv, move(root));
         }
         return found;

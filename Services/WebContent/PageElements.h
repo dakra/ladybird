@@ -56,8 +56,8 @@ GC::Ptr<Web::DOM::Element> cover_of_page(Web::Page&);
 // field has the focus and all of its text is selected, and "done" for what "fill" fills without typing; "click" answers
 // "click" with the point to click in the device pixels of the viewport of the local root that the element is in, that
 // root as "navigable" (PageHints::name_of_root) and the element as "node", and "screenshot" answers "node" with the
-// element, the root, and as "in_frame" whether the element is in another document than the top-level one of the page. A
-// "covered" for a click or a hover names the root too, and as "by" what lies over the element, when something does
+// element, the root, and as "by_boxes" whether the screenshot is one that take_screenshot() takes. A "covered" for a
+// click or a hover names the root too, and as "by" what lies over the element, when something does
 // (PageOutline::name_of()): the dialog that a user would deal with, or else the outermost element that does not have
 // the covered one in it, or the frame that fills it. It has the "next_ref" of an outline. An answer of "bad_selector",
 // "not_fillable", "no_option" or "not_taken" is final, and so is "stale" when no process of the page has the ref.
@@ -71,7 +71,8 @@ JsonValue act(Web::Page&, StringView action, Utf16String const& selector, Option
 
 // Names the Compositor the frame of the screenshot that the UI process asked it for: where the boxes of the element are
 // in the local root that its document is in, once the frames of this process around the element show it. That is for
-// an element in a frame, which Web::Page takes no screenshot of. False if there is nothing to name.
+// an element in another document than the top-level one of the page, and for one that has only the boxes of
+// what is in it: Web::Page takes no screenshot of either. False if there is nothing to name.
 bool take_screenshot(Web::Page&, Compositing::ScreenshotRequestId, Web::UniqueNodeID);
 
 // Forgets a page that is gone.

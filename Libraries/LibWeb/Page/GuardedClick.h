@@ -64,5 +64,9 @@ GuardedClickDecision decide_guarded_click(Page&, HTML::LocalNavigable& root, Opt
 // What a mouse event at the position would hit, starting from the local root's document and going into the documents of
 // same-process frames, as event dispatch does. Over a frame another process hosts, that is the frame's container.
 WEB_API GC::Ptr<DOM::Node> node_hit_from_local_root(HTML::LocalNavigable& root, CSSPixelPoint visual_viewport_position);
+// Whether a node is an element or in it in the flat tree, as what a slot shows is in the slot.
+WEB_API bool is_in_flat_tree_of(DOM::Node const& element, DOM::Node const&);
+// Scrolls a text into the middle of the view if it is out of it, as DOM::scroll_element_into_view() does an element.
+WEB_API void scroll_text_into_view(DOM::Text&);
 
 }

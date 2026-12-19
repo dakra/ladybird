@@ -3395,10 +3395,10 @@ void EmacsWebView::did_act_on_element(WebContentPage& page, u64 question, JsonVa
         screenshot.timeout->stop();
         screenshot.retry->stop();
         set_pending_screenshot({ move(screenshot.request), move(screenshot.path), page, true });
-        // NB: A page takes a screenshot of a node of its top-level document alone, and has none in a process that
-        //     hosts the document of a frame only.
+        // NB: A page takes a screenshot of a node with a box in its top-level document alone, and has no such document in
+        //     a process that hosts the document of a frame only.
         auto request = request_screenshot_of(page);
-        if (answer->get_bool("in_frame"sv).value_or(false))
+        if (answer->get_bool("by_boxes"sv).value_or(false))
             page.async_take_element_screenshot(request, Web::UniqueNodeID { static_cast<i64>(*node) });
         else
             page.async_take_dom_node_screenshot(request, Web::UniqueNodeID { static_cast<i64>(*node) });
