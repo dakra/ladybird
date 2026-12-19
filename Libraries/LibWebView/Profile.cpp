@@ -143,7 +143,7 @@ ErrorOr<Profile> Profile::create(ProfileSelection const& selection, ProfileRoots
         return Profile { "temporary"sv, move(paths), move(root) };
     }
 
-    auto identifier = selection.name.value_or(DEFAULT_PROFILE_NAME);
+    auto identifier = selection.name.value_or(roots.default_name);
 
     ProfilePaths paths {
         .config = profile_path(roots.config, roots.directory, identifier),

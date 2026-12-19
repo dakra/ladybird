@@ -1652,9 +1652,13 @@ ErrorOr<void> Application::create_profile([[maybe_unused]] Optional<StringView> 
     profile_roots.cache = LexicalPath { profile_roots.cache }.parent().string();
 #endif
 
-    // The server keeps its profiles apart from those of the Ladybird app, which can be of another version.
-    if (m_browser_options.headless_mode == HeadlessMode::Server)
+    // The server keeps its profiles apart from those of the Ladybird app, which can be of another version. They have no
+    // runtime files, and the runtime directory can be missing, as in a container.
+    if (m_browser_options.headless_mode == HeadlessMode::Server) {
         profile_roots.directory = "zweipunkt"sv;
+        profile_roots.default_name = "default"sv;
+        profile_roots.runtime = profile_roots.cache;
+    }
 
     m_instance_data_directory = LexicalPath::join(profile_roots.data, "Ladybird"sv).string();
 

@@ -25,6 +25,7 @@ struct ProfileSelection {
 struct ProfileRoots {
     // The directory in each root that has the profiles.
     StringView directory { "Ladybird"sv };
+    StringView default_name { DEFAULT_PROFILE_NAME };
     ByteString config;
     ByteString data;
     ByteString cache;

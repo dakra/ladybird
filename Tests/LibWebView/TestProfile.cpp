@@ -133,6 +133,11 @@ TEST_CASE(layout_in_a_directory_of_its_own)
     EXPECT_EQ(profile.paths().data, LexicalPath::join(profile_roots.data, "zweipunkt/Profiles/work"sv).string());
     EXPECT_EQ(profile.paths().cache, LexicalPath::join(profile_roots.cache, "zweipunkt/Profiles/work"sv).string());
     EXPECT_EQ(profile.paths().runtime, LexicalPath::join(profile_roots.runtime, "zweipunkt/Profiles/work"sv).string());
+
+    profile_roots.default_name = "main"sv;
+    auto default_profile = MUST(WebView::Profile::create({}, profile_roots));
+    EXPECT_EQ(default_profile.identifier(), "main"sv);
+    EXPECT_EQ(default_profile.paths().data, LexicalPath::join(profile_roots.data, "zweipunkt/Profiles/main"sv).string());
     remove_test_root();
 }
 
